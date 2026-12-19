@@ -52,6 +52,7 @@
     "allow-reforged-browser-pause",
     "allow-reforged-browser-rate",
     "allow-reforged-browser-storage",
-    "allow-reforged-browser-cleanup"
+    "allow-reforged-browser-cleanup",
+    "allow-reforged-browser-set-storage"
   ]
 }

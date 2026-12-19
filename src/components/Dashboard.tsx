@@ -237,6 +237,18 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
     } catch (err) { setReforgedError(String(err)); }
     finally { setBrowserStorageBusy(false); }
   }
+  async function chooseBrowserStorage() {
+    try {
+      const selected = await openDialog({title:'Select a folder or drive for Reforged archives',directory:true,multiple:false});
+      if (typeof selected !== 'string') return;
+      if (!window.confirm('Copy existing browser archives to a dedicated folder in this location? The previous files will remain until you remove them manually.')) return;
+      setBrowserStorageBusy(true);
+      setReforgedError(null);
+      setBrowserStorage(await invoke<{location:string;storedBytes:number;obsoleteBytes:number}>('reforged_browser_set_storage',{directory:selected}));
+      setBrowserStatus(await getReforgedBrowserStatus());
+    } catch(err) { setReforgedError(String(err)); }
+    finally { setBrowserStorageBusy(false); }
+  }
   async function chooseBrowserImport() {
     try {
       const selected = await openDialog({title:'Choose an existing Reforged installation (contains Data)',directory:true,multiple:false});
@@ -1666,7 +1678,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
         {browserMode ? <section className="reforged-layout"><div className="panel">{clientSelector}<p>Downloaded archives are stored in PAL's persistent local data folder and reused on later launches. The game can stream assets while a download is running.</p>
           <h3>Reuse existing game files</h3><p>{browserImport||'PAL automatically checks your saved Windows installation if available.'}</p><div className="patch-actions"><button disabled={browserDownloading} onClick={()=>void chooseBrowserImport()}>Choose existing installation</button>{browserImport&&<button className="secondary" disabled={browserDownloading} onClick={()=>{setBrowserImport('');localStorage.removeItem('aethro.reforged.browser.import');}}>Use default</button>}</div>
           <h3>Download speed limit</h3><label>Maximum archive download speed <select value={browserRate} onChange={e=>void changeBrowserRate(Number(e.target.value))}>{[[0,'Unlimited'],[512,'512 KiB/s'],[1024,'1 MiB/s'],[2048,'2 MiB/s'],[5120,'5 MiB/s'],[10240,'10 MiB/s'],[20480,'20 MiB/s']].map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
-          <h3>Archive storage</h3><p>{browserStorage?.location||'Loading location…'}</p>{browserStorage&&<p>{formatBytes(browserStorage.storedBytes)} stored · {formatBytes(browserStorage.obsoleteBytes)} obsolete</p>}<div className="patch-actions"><button className="secondary" disabled={browserStorageBusy} onClick={()=>void refreshBrowserStorage()}>Refresh usage</button><button disabled={browserDownloading||browserStorageBusy||!browserStorage?.obsoleteBytes} onClick={()=>{if(window.confirm('Remove obsolete browser archive versions? Current archives, addons and settings will be kept.')) void refreshBrowserStorage(true);}}>Clean obsolete archives</button></div></div></section> : <section className="reforged-layout">
+          <h3>Archive storage</h3><p>{browserStorage?.location||'Loading location…'}</p><button className="secondary" disabled={browserDownloading||browserStorageBusy} onClick={()=>void chooseBrowserStorage()}>{browserStorageBusy?'Working…':'Change storage location'}</button>{browserStorage&&<p>{formatBytes(browserStorage.storedBytes)} stored · {formatBytes(browserStorage.obsoleteBytes)} obsolete</p>}<div className="patch-actions"><button className="secondary" disabled={browserStorageBusy} onClick={()=>void refreshBrowserStorage()}>Refresh usage</button><button disabled={browserDownloading||browserStorageBusy||!browserStorage?.obsoleteBytes} onClick={()=>{if(window.confirm('Remove obsolete browser archive versions? Current archives, addons and settings will be kept.')) void refreshBrowserStorage(true);}}>Clean obsolete archives</button></div></div></section> : <section className="reforged-layout">
           <div className="panel">
             <div className="panel-heading">
               <h2>Client</h2>

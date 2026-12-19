@@ -4180,9 +4180,88 @@ fn reforged_browser_rate(kib_per_second: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn browser_cache_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+fn browser_storage_config(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("reforged-browser-storage.json"))
+}
+
+fn default_browser_cache_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?
         .join("reforged-browser").join("archives"))
+}
+
+fn browser_cache_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let config = browser_storage_config(app)?;
+    match fs::read(&config) {
+        Ok(bytes) => {
+            let path: PathBuf = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if !path.is_absolute() || !path.is_dir() {
+                return Err("The selected Reforged archive drive is unavailable. Reconnect it or select another location.".into());
+            }
+            Ok(path)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_browser_cache_dir(app),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+// Copy only launcher-owned version directories; never follow symlinks.
+// The previous directory is retained until the player confirms the new location.
+fn copy_archive_tree(source: &Path, dest: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        let target = dest.join(entry.file_name());
+        if kind.is_dir() { copy_archive_tree(&entry.path(), &target)?; }
+        else if kind.is_file() { fs::copy(entry.path(), target).map_err(|e| e.to_string())?; }
+        else { return Err("Archive storage contains an unsupported link or special file.".into()); }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn reforged_browser_set_storage(app_handle: tauri::AppHandle, directory: String) -> Result<BrowserStorageInfo, String> {
+    let _guard = BROWSER_DOWNLOAD.get_or_init(|| Mutex::new(())).try_lock()
+        .map_err(|_| "Finish or pause game downloads first.")?;
+    if app_handle.get_webview_window("reforged-browser").is_some() {
+        return Err("Close Reforged before changing its archive location.".into());
+    }
+    let parent = PathBuf::from(directory).canonicalize().map_err(|e| e.to_string())?;
+    if !parent.is_dir() { return Err("Choose an existing folder.".into()); }
+    let target = parent.join("PAL-Reforged-Archives");
+    let old = browser_cache_dir(&app_handle).or_else(|_| default_browser_cache_dir(&app_handle))?;
+    let old_absolute = old.canonicalize().unwrap_or_else(|_| old.clone());
+    if target == old_absolute { return reforged_browser_storage(app_handle).await; }
+    if target.starts_with(&old_absolute) || old_absolute.starts_with(&target) {
+        return Err("Choose a location outside the current archive folder.".into());
+    }
+    if target.exists() {
+        return Err("Choose a folder without an existing PAL-Reforged-Archives directory. PAL will not overwrite existing files.".into());
+    }
+    let stage = parent.join(format!(".pal-archive-move-{}", generate_uuid_v4()));
+    let target_copy = target.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        fs::create_dir(&stage).map_err(|e| e.to_string())?;
+        let result = (|| {
+            if old.is_dir() {
+                for entry in fs::read_dir(&old).map_err(|e| e.to_string())? {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    if entry.file_type().map_err(|e| e.to_string())?.is_dir() &&
+                        is_real_sha256(&entry.file_name().to_string_lossy()) {
+                        copy_archive_tree(&entry.path(), &stage.join(entry.file_name()))?;
+                    }
+                }
+            }
+            fs::rename(&stage, &target_copy).map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if result.is_err() { let _ = fs::remove_dir_all(&stage); }
+        result
+    }).await.map_err(|e| e.to_string())??;
+    let config = browser_storage_config(&app_handle)?;
+    fs::create_dir_all(config.parent().ok_or("Invalid storage settings path.")?).map_err(|e| e.to_string())?;
+    fs::write(&config, serde_json::to_vec(&target).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    reforged_browser_storage(app_handle).await
 }
 
 // Reuse bytes without hard-linking mutable Windows files to the immutable cache.
@@ -4397,14 +4476,23 @@ async fn reforged_browser_download(app_handle: tauri::AppHandle, verify: bool, i
         }
         if browser_pause_requested() { return Err(BROWSER_PAUSED.into()); }
         if !valid {
-            download_manifest_file(&client, &root, file, "Reforged", REFORGED_DOWNLOAD_PATH_PREFIX,
+            let seed_root = root.clone();
+            let seed_file = file.clone();
+            tauri::async_runtime::spawn_blocking(move || seed_archive_partial(&seed_root, &seed_file))
+                .await.map_err(|e| e.to_string())??;
+            let download_result = download_manifest_file(&client, &root, file, "Reforged", REFORGED_DOWNLOAD_PATH_PREFIX,
                 Some(DownloadProgress {
                     app_handle: &app_handle, event_name: "reforged-browser-progress",
                     current_file: file.path.clone(), current_index: index + 1,
                     total_files: files.len(), downloaded_before_file: ready_bytes, total_bytes,
-                })).await?;
+                })).await;
+            if let Err(error) = download_result {
+                if error.contains("hash mismatch") { clear_archive_blocks(&root).await; }
+                return Err(error);
+            }
         }
         fs::write(&marker, &file.sha256).map_err(|e| e.to_string())?;
+        clear_archive_blocks(&root).await;
         ready_bytes += size;
         emit_managed_progress(&app_handle, "reforged-browser-progress", "installing",
             format!("Verified {}", file.path), Some(file.path.clone()), index + 1, files.len(),
@@ -4413,11 +4501,139 @@ async fn reforged_browser_download(app_handle: tauri::AppHandle, verify: bool, i
     Ok(BrowserArchiveStatus { total_files: files.len(), ready_files: files.len(), total_bytes, ready_bytes })
 }
 
+
+// Store complete, individually verified 1 MiB blocks in the same versioned
+// directory as the archive. Only hashes from the authenticated game page are
+// accepted as expectations; the bytes themselves come from our distribution URL.
+const PAL_BLOCK_SIZE: u64 = 1024 * 1024;
+static BROWSER_BLOCK_LOCKS: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
+static BROWSER_BLOCK_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn browser_block_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(client) = BROWSER_BLOCK_HTTP.get() { return Ok(client); }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(7))
+        .redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
+    let _ = BROWSER_BLOCK_HTTP.set(client);
+    BROWSER_BLOCK_HTTP.get().ok_or_else(|| "Archive connection unavailable.".into())
+}
+
+async fn browser_cached_block(root: &Path, file: &ShadowsManifestFile, offset: u64, count: u32, expected_hash: &str) -> Result<Vec<u8>, String> {
+    if !is_real_sha256(expected_hash) { return Err("Invalid block checksum.".into()); }
+    let size = file.size_bytes.ok_or("Missing archive size.")?;
+    let index = offset / PAL_BLOCK_SIZE;
+    let start = index * PAL_BLOCK_SIZE;
+    let length = PAL_BLOCK_SIZE.min(size - start);
+    let end = offset.checked_add(count as u64).ok_or("Invalid range.")?;
+    if end > start + length { return Err("Range spans cache blocks.".into()); }
+    let locks = BROWSER_BLOCK_LOCKS.get_or_init(|| (0..64).map(|_| Mutex::new(())).collect());
+    let stripe = (index as usize + file.sha256.bytes().map(usize::from).sum::<usize>()) % locks.len();
+    let _guard = locks[stripe].lock().await;
+    let dir = root.join("blocks");
+    let path = dir.join(format!("{}-{}.bin", index, expected_hash.to_ascii_lowercase()));
+    let mut bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) if bytes.len() as u64 == length && sha256_bytes(&bytes).eq_ignore_ascii_case(expected_hash) => Some(bytes),
+        Ok(_) => { let _ = tokio::fs::remove_file(&path).await; None }
+        Err(_) => None,
+    };
+    if bytes.is_none() {
+        // A running full download may already have this range on disk. Check
+        // its independently published block hash before using partial bytes.
+        let archive = safe_join(root, &file.path)?;
+        let name = archive.file_name().ok_or("Invalid archive path.")?.to_string_lossy();
+        let partial = archive.with_file_name(format!("{name}.download"));
+        if let Ok(mut input) = tokio::fs::File::open(&partial).await {
+            use tokio::io::AsyncSeekExt;
+            let mut block = vec![0_u8; length as usize];
+            if input.seek(std::io::SeekFrom::Start(start)).await.is_ok() &&
+                input.read_exact(&mut block).await.is_ok() &&
+                sha256_bytes(&block).eq_ignore_ascii_case(expected_hash) {
+                bytes = Some(block);
+            }
+        }
+    }
+    if bytes.is_none() {
+        let url = validate_manifest_download_url(file.url.as_deref().ok_or("Missing archive URL.")?, "Reforged", REFORGED_DOWNLOAD_PATH_PREFIX)?;
+        let range = format!("bytes={start}-{}", start + length - 1);
+        let expected_range = format!("bytes {start}-{}/{size}", start + length - 1);
+        let mut response = browser_block_client()?.get(url)
+            .header(reqwest::header::RANGE, range)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send().await.map_err(|e| e.to_string())?;
+        if response.status() != reqwest::StatusCode::PARTIAL_CONTENT ||
+            response.headers().get(reqwest::header::CONTENT_RANGE).and_then(|h| h.to_str().ok()) != Some(expected_range.as_str()) {
+            return Err("Distribution server did not return the expected archive range.".into());
+        }
+        let mut block = Vec::with_capacity(length as usize);
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+            if block.len() as u64 + chunk.len() as u64 > length { return Err("Archive block exceeds expected size.".into()); }
+            block.extend_from_slice(&chunk);
+        }
+        if block.len() as u64 != length || !sha256_bytes(&block).eq_ignore_ascii_case(expected_hash) {
+            return Err("Archive block failed integrity verification.".into());
+        }
+        // Persist using a unique staging file. If storage is full, return the
+        // verified bytes anyway so gameplay is not interrupted.
+        if tokio::fs::create_dir_all(&dir).await.is_ok() {
+            let temp = dir.join(format!(".pal-block-{}", generate_uuid_v4()));
+            if tokio::fs::write(&temp, &block).await.is_ok() {
+                let _ = tokio::fs::rename(&temp, &path).await;
+            }
+            let _ = tokio::fs::remove_file(&temp).await;
+        }
+        bytes = Some(block);
+    }
+    let bytes = bytes.ok_or("Archive block unavailable.")?;
+    let from = (offset - start) as usize;
+    Ok(bytes[from..from + count as usize].to_vec())
+}
+
+fn seed_archive_partial(root: &Path, file: &ShadowsManifestFile) -> Result<(), String> {
+    let dir = root.join("blocks");
+    if !dir.is_dir() { return Ok(()); }
+    let size = file.size_bytes.ok_or("Missing archive size.")?;
+    let archive = safe_join(root, &file.path)?;
+    let name = archive.file_name().ok_or("Invalid archive path.")?.to_string_lossy();
+    let partial = archive.with_file_name(format!("{name}.download"));
+    let mut at = partial.metadata().map(|m| m.len()).unwrap_or(0);
+    if at >= size || at % PAL_BLOCK_SIZE != 0 { return Ok(()); }
+    let mut blocks: HashMap<u64, (PathBuf, String)> = HashMap::new();
+    for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file() { continue; }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some((index, hash)) = name.strip_suffix(".bin").and_then(|s| s.split_once('-')) {
+            if let Ok(index) = index.parse::<u64>() {
+                if is_real_sha256(hash) { blocks.insert(index, (entry.path(), hash.to_string())); }
+            }
+        }
+    }
+    if !blocks.contains_key(&(at / PAL_BLOCK_SIZE)) { return Ok(()); }
+    fs::create_dir_all(partial.parent().ok_or("Invalid archive path.")?).map_err(|e| e.to_string())?;
+    let mut output = OpenOptions::new().create(true).append(true).open(&partial).map_err(|e| e.to_string())?;
+    while at < size {
+        if browser_pause_requested() { return Err(BROWSER_PAUSED.into()); }
+        let Some((path, hash)) = blocks.get(&(at / PAL_BLOCK_SIZE)) else { break };
+        let Ok(bytes) = fs::read(path) else { break };
+        if bytes.len() as u64 != PAL_BLOCK_SIZE.min(size-at) || !sha256_bytes(&bytes).eq_ignore_ascii_case(hash) { break; }
+        output.write_all(&bytes).map_err(|e| e.to_string())?;
+        at += bytes.len() as u64;
+    }
+    output.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// A completed archive is authoritative; remove redundant progressive cache
+// blocks after the full file is verified. In-flight readers may safely retry.
+async fn clear_archive_blocks(root: &Path) {
+    let _ = tokio::fs::remove_dir_all(root.join("blocks")).await;
+}
+
 // The remote game window receives only MPQ bytes from the current manifest.
 // It cannot select arbitrary local files, start downloads or access launcher tokens.
 #[tauri::command]
 async fn reforged_browser_read(app_handle: tauri::AppHandle, path: String, version: String,
-    offset: u64, count: u32) -> Result<tauri::ipc::Response, String> {
+    offset: u64, count: u32, block_hash: Option<String>) -> Result<tauri::ipc::Response, String> {
     if count == 0 || count > 1048576 { return Err("Invalid archive range.".into()); }
     let manifest = load_reforged_manifest().await?;
     let file = browser_archive_files(&manifest).into_iter().find(|f| {
@@ -4428,7 +4644,10 @@ async fn reforged_browser_read(app_handle: tauri::AppHandle, path: String, versi
         return Err("Invalid archive range.".into());
     }
     let root = browser_archive_root(&app_handle, &file.sha256)?;
-    if !browser_archive_ready(&root, &file)? { return Err("Archive is not downloaded.".into()); }
+    if !browser_archive_ready(&root, &file)? {
+        let hash = block_hash.as_deref().ok_or("Archive is not downloaded.")?;
+        return Ok(tauri::ipc::Response::new(browser_cached_block(&root, &file, offset, count, hash).await?));
+    }
     let path = safe_join(&root, &file.path)?;
     let mut archive = tokio::fs::File::open(path).await.map_err(|e| e.to_string())?;
     use tokio::io::AsyncSeekExt;
@@ -4897,6 +5116,7 @@ pub fn run() {
             reforged_platform,
             reforged_browser_pause,
             reforged_browser_rate,
+            reforged_browser_set_storage,
             reforged_browser_storage,
             reforged_browser_cleanup,
             reforged_browser_status,

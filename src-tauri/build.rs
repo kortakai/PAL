@@ -43,6 +43,7 @@ fn main() {
         "reforged_platform",
         "reforged_browser_pause",
         "reforged_browser_rate",
+        "reforged_browser_set_storage",
         "reforged_browser_storage",
         "reforged_browser_cleanup",
         "reforged_browser_status",
