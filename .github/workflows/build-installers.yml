@@ -8,6 +8,10 @@ on:
         required: false
         type: string
   push:
+    branches:
+      - 'feature/pal-v3'
+    paths:
+      - '.github/workflows/build-installers.yml'
     tags:
       - 'app-v*'
 
