@@ -28,5 +28,35 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     fs::write(out_dir.join("patched_lib.rs"), source).expect("Unable to write patched library");
 
-    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&["reforged_browser_read"]))).expect("Unable to build launcher permissions");
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
+        "hash_file",
+        "check_shadows_install",
+        "repair_shadows_install",
+        "reforged_platform",
+        "reforged_browser_status",
+        "reforged_browser_download",
+        "reforged_browser_read",
+        "check_reforged_install",
+        "check_reforged_manifest_update",
+        "repair_reforged_install",
+        "prepare_reforged_launch",
+        "detect_local_minecraft_profile",
+        "detect_local_reforged_account",
+        "get_reforged_mac_runtime",
+        "set_reforged_macos_shortcut",
+        "open_wowsilicon_app",
+        "get_recent_wowsilicon_shortcut_directory",
+        "set_reforged_install_dir",
+        "fetch_text",
+        "api_request_json",
+        "oauth_login",
+        "oauth_refresh",
+        "mud_terminal_connect",
+        "mud_terminal_send",
+        "mud_terminal_disconnect",
+        "check_game_server_status",
+        "open_minecraft_launcher",
+        "open_reforged_client",
+        "launch_placeholder"
+    ]))).expect("Unable to build launcher permissions");
 }

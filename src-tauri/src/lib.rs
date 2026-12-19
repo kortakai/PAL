@@ -4216,7 +4216,7 @@ async fn reforged_browser_read(app_handle: tauri::AppHandle, path: String, versi
         f.path == path && f.sha256.eq_ignore_ascii_case(&version)
     }).ok_or("Archive version unavailable.")?;
     let size = file.size_bytes.ok_or("Missing archive size.")?;
-    if offset.checked_add(count as u64).is_none_or(|end| end > size) {
+    if offset.checked_add(count as u64).map_or(true, |end| end > size) {
         return Err("Invalid archive range.".into());
     }
     let root = browser_archive_root(&app_handle, &file.sha256)?;
