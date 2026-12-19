@@ -36,6 +36,8 @@ fn main() {
         "reforged_addon_list",
         "reforged_addon_install",
         "reforged_addon_remove",
+        "reforged_browser_addon_manifest",
+        "reforged_browser_addon_read",
         "reforged_platform",
         "reforged_browser_status",
         "reforged_browser_download",

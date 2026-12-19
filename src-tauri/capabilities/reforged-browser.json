@@ -11,6 +11,8 @@
     ]
   },
   "permissions": [
-    "allow-reforged-browser-read"
+    "allow-reforged-browser-read",
+    "allow-reforged-browser-addon-manifest",
+    "allow-reforged-browser-addon-read"
   ]
 }

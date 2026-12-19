@@ -31,7 +31,7 @@ export function ReforgedAddons({browser,openExternal}:{browser:boolean;openExter
     try {
       await invoke('reforged_addon_install',{browser,releaseId:release.id});
       await refresh();
-      setNotice(browser?'Addon saved to browser storage. Game loading integration is not connected yet.':'Addon installed. Restart Reforged to load it.');
+      setNotice(browser?'Addon installed in browser storage. Restart Reforged to load it.':'Addon installed. Restart Reforged to load it.');
     } catch(e){setError(String(e));} finally{setBusy(false);}
   }
   async function remove(item:Installed) {
@@ -44,7 +44,7 @@ export function ReforgedAddons({browser,openExternal}:{browser:boolean;openExter
     <div className="hub-panel-heading"><div><span className="hub-kicker">REFORGED · {browser?'BROWSER':'WINDOWS'}</span><h2>Addon Manager</h2></div><button onClick={()=>void refresh()} disabled={busy||loading}>Refresh</button></div>
     <div className="pal-addon-tabs" aria-label="Addon categories">{sections.map(s=><button key={s.id} aria-pressed={section===s.id} onClick={()=>setSection(s.id)}>{s.label}</button>)}</div>
     <div className="pal-addon-tools"><input aria-label="Search addons" placeholder="Search addons" value={search} onChange={e=>setSearch(e.target.value)}/><button onClick={()=>void openExternal('https://playaethro.online/games/reforged/addons')}>Website library ↗</button></div>
-    {browser&&<p className="pal-addon-note">Browser packages are saved locally; connecting them to the game filesystem is still in development.</p>}
+    {browser&&<p className="pal-addon-note">Browser addons are loaded at game startup. Restart the game after installing or updating addons.</p>}
     {error&&<p className="error" role="alert">{error}</p>}{notice&&<p role="status">{notice}</p>}{loading&&<p>Loading addons…</p>}
     <div className="pal-addon-grid">
     {section==='installed' ? installed.filter(i=>match(i.name,i.folder)).map(i=>{

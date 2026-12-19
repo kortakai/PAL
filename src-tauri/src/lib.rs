@@ -4465,6 +4465,108 @@ async fn reforged_addon_remove(app_handle: tauri::AppHandle, browser: bool, fold
     fs::remove_dir_all(target).map_err(|e| e.to_string())
 }
 
+
+// Read-only overlay for optional addons installed in PAL's browser storage.
+// Account-specific WTF and SavedVariables remain in the existing authenticated
+// browser bridge; this command must never expose them to the game webview.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserAddonEntry {
+    path: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+fn browser_addon_relative(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    parts.len() >= 2 && parts.len() <= 10 && path.len() <= 240
+        && addon_folder_valid(parts[0]) && parts.iter().all(|p| addon_component_valid(p))
+        && matches!(ext.as_str(), "toc"|"lua"|"xml"|"txt"|"md"|"blp"|"tga"|"png"|"jpg"|"jpeg"|"ogg"|"mp3"|"wav"|"ttf"|"otf")
+}
+
+fn browser_addon_entries(root: &Path, protected: &HashSet<String>) -> Result<Vec<BrowserAddonEntry>, String> {
+    fn walk(root: &Path, dir: &Path, depth: usize, total: &mut u64, output: &mut Vec<BrowserAddonEntry>) -> Result<(), String> {
+        if depth > 8 { return Err("Addon folder nesting is too deep.".into()); }
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if entry.file_name().to_string_lossy().starts_with('.') { continue; }
+            if kind.is_symlink() { return Err("Addon symlinks are not supported.".into()); }
+            let path = entry.path();
+            if kind.is_dir() { walk(root, &path, depth+1, total, output)?; continue; }
+            if !kind.is_file() { return Err("Unsupported addon file.".into()); }
+            let relative = path.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+            if !browser_addon_relative(&relative) { return Err("Unsupported addon path.".into()); }
+            let size = entry.metadata().map_err(|e| e.to_string())?.len();
+            *total = total.checked_add(size).ok_or("Addon size overflow.")?;
+            if size > 8 * 1024 * 1024 || *total > 64 * 1024 * 1024 || output.len() >= 4000 {
+                return Err("Browser addon overlay exceeds 64 MiB or 4000 files.".into());
+            }
+            output.push(BrowserAddonEntry { path: format!("Interface/AddOns/{relative}"), size_bytes:size, sha256:sha256_file(&path)? });
+        }
+        Ok(())
+    }
+    let mut result = Vec::new();
+    let mut total = 0;
+    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() || !addon_folder_valid(&name)
+            || protected.contains(&name.to_ascii_lowercase()) || name.to_ascii_lowercase().starts_with("blizzard_") { continue; }
+        let folder = entry.path();
+        if !addon_receipt(&folder).is_some_and(|receipt| receipt.managed && receipt.folder == name)
+            || !folder.join(format!("{name}.toc")).is_file() { continue; }
+        walk(root, &folder, 0, &mut total, &mut result)?;
+    }
+    result.sort_by(|a,b| a.path.cmp(&b.path));
+    let mut seen = HashSet::new();
+    if result.iter().any(|e| !seen.insert(e.path.to_ascii_lowercase())) {
+        return Err("Browser addon files have conflicting names.".into());
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn reforged_browser_addon_manifest(app_handle: tauri::AppHandle) -> Result<Vec<BrowserAddonEntry>, String> {
+    let manifest = load_reforged_manifest().await?;
+    let protected = protected_addon_folders(&manifest);
+    let root = addon_root(&app_handle, true)?;
+    tauri::async_runtime::spawn_blocking(move || browser_addon_entries(&root, &protected))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reforged_browser_addon_read(app_handle: tauri::AppHandle, path: String, sha256: String) -> Result<tauri::ipc::Response, String> {
+    let relative = path.strip_prefix("Interface/AddOns/").ok_or("Not an addon path.")?;
+    if !browser_addon_relative(relative) || !is_real_sha256(&sha256) { return Err("Invalid addon path.".into()); }
+    let folder = relative.split('/').next().ok_or("Invalid addon path.")?;
+    let manifest = load_reforged_manifest().await?;
+    if protected_addon_folders(&manifest).contains(&folder.to_ascii_lowercase()) || folder.to_ascii_lowercase().starts_with("blizzard_") {
+        return Err("Game-managed addon.".into());
+    }
+    let root = addon_root(&app_handle, true)?;
+    if !addon_receipt(&root.join(folder)).is_some_and(|r| r.managed && r.folder == folder) {
+        return Err("Addon is not managed by PAL.".into());
+    }
+    let mut file = root.clone();
+    for component in relative.split('/') {
+        file.push(component);
+        let meta = fs::symlink_metadata(&file).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() { return Err("Addon symlinks are not supported.".into()); }
+    }
+    let file = file.canonicalize().map_err(|e| e.to_string())?;
+    if !file.starts_with(&root) { return Err("Addon path escaped storage.".into()); }
+    let mut handle = File::open(file).map_err(|e| e.to_string())?;
+    if !handle.metadata().map_err(|e| e.to_string())?.is_file() { return Err("Not an addon file.".into()); }
+    let mut bytes = Vec::new();
+    handle.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > 8 * 1024 * 1024 || !sha256_bytes(&bytes).eq_ignore_ascii_case(&sha256) {
+        return Err("Addon changed while loading. Restart Reforged.".into());
+    }
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 #[tauri::command]
 fn reforged_platform() -> &'static str {
     std::env::consts::OS
@@ -4491,6 +4593,8 @@ pub fn run() {
             reforged_addon_list,
             reforged_addon_install,
             reforged_addon_remove,
+            reforged_browser_addon_manifest,
+            reforged_browser_addon_read,
             reforged_platform,
             reforged_browser_status,
             reforged_browser_download,
