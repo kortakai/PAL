@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { getVersion } from '@tauri-apps/api/app';
 import { Dashboard } from './components/Dashboard';
 import { LoginScreen } from './components/LoginScreen';
@@ -84,6 +85,8 @@ export function App() {
   }, [session?.accessToken]);
 
   async function logout() {
+    const browser = await WebviewWindow.getByLabel('reforged-browser');
+    if (browser) await browser.close();
     if (session) await logoutSession(session);
     setSession(null);
     setHome(null);

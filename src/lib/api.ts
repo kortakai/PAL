@@ -632,6 +632,25 @@ export async function getDominionAccess(session: AuthSession): Promise<DominionA
   return normalizeDominionAccess(response);
 }
 
+export async function getReforgedPlatform(): Promise<string> {
+  return invoke<string>('reforged_platform');
+}
+
+export async function requestReforgedBrowserLaunch(session: AuthSession): Promise<string> {
+  const response = await withTimeout(
+    apiRequestUrl<{ launch_url: string }>(`${REFORGED_PROFILE_URL}/browser/launch`, {
+      method: 'POST', token: session.accessToken
+    }), REFORGED_TIMEOUT_MS, 'Reforged browser launch'
+  );
+  const url = new URL(response.launch_url);
+  if (url.origin !== 'https://playaethro.online' || url.pathname !== '/play/reforged/launcher/consume' ||
+      url.username || url.password || url.hash || !/^[a-f0-9]{64}$/.test(url.searchParams.get('code') ?? '') ||
+      [...url.searchParams.keys()].length !== 1) {
+    throw new Error('Reforged returned an invalid browser launch destination.');
+  }
+  return url.href;
+}
+
 export async function requestDominionLaunch(session: AuthSession): Promise<DominionLaunchHandoff> {
   const response = await withTimeout(
     apiRequestUrl<unknown>(DOMINION_LAUNCH_URL, { method: 'POST', token: session.accessToken }),

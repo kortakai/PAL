@@ -5,7 +5,6 @@ import LibraryIcon from 'lucide-react/dist/esm/icons/library.js';
 import DownloadIcon from 'lucide-react/dist/esm/icons/download.js';
 import SettingsIcon from 'lucide-react/dist/esm/icons/settings.js';
 import ArrowUpRight from 'lucide-react/dist/esm/icons/arrow-up-right.js';
-import AppleIcon from 'lucide-react/dist/esm/icons/apple.js';
 import SearchIcon from 'lucide-react/dist/esm/icons/search.js';
 import MegaphoneIcon from 'lucide-react/dist/esm/icons/megaphone.js';
 import UserRoundIcon from 'lucide-react/dist/esm/icons/user-round.js';
@@ -37,9 +36,9 @@ import {
   getKalismorCharacters,
   getLauncherNews,
   getReforgedProfile,
-  getReforgedMacRuntime,
+  getReforgedPlatform,
+  requestReforgedBrowserLaunch,
   openMinecraftLauncher,
-  openWoWSilicon,
   openReforgedClient,
   prepareReforgedLaunch,
   recordShadowsLaunch,
@@ -49,9 +48,7 @@ import {
   requestKalismorLoginToken,
   requestDominionLaunch,
   sendMudTerminalInput,
-  setReforgedMacShortcut,
   setReforgedInstallDir,
-  getRecentWoWSiliconShortcutDirectory,
   searchReforgedStaffPlayers,
   runReforgedStaffAction,
   setReforgedGamePassword,
@@ -68,7 +65,6 @@ import type {
   ModpackCheckResult,
   ModpackFileStatus,
   ReforgedProfile,
-  ReforgedMacRuntime,
   ReforgedManifestUpdate,
   LauncherStaffAccess,
   LauncherStaffAction,
@@ -216,8 +212,20 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
   const [reforgedInstallState, setReforgedInstallState] = useState<ShadowsInstallState>('notChecked');
   const [reforgedProgress, setReforgedProgress] = useState<ShadowsRepairProgress | null>(null);
   const [reforgedAccount, setReforgedAccount] = useState<LocalReforgedAccount | null>(null);
-  const [reforgedMacRuntime, setReforgedMacRuntime] = useState<ReforgedMacRuntime | null>(null);
-  const [choosingWoWSiliconShortcut, setChoosingWoWSiliconShortcut] = useState(false);
+  const [reforgedPlatform, setReforgedPlatform] = useState<string | null>(null);
+  const [reforgedClientChoice, setReforgedClientChoice] = useState<'windows' | 'browser'>(() =>
+    localStorage.getItem('aethro.reforged.client.v3') === 'browser' ? 'browser' : 'windows');
+  const browserMode = reforgedPlatform !== 'windows' || reforgedClientChoice === 'browser';
+
+  useEffect(() => {
+    void getReforgedPlatform().then(setReforgedPlatform).catch(() => setReforgedPlatform('unknown'));
+  }, []);
+
+  function chooseReforgedClient(choice: 'windows' | 'browser') {
+    if (choice === 'windows' && reforgedPlatform !== 'windows') return;
+    setReforgedClientChoice(choice);
+    localStorage.setItem('aethro.reforged.client.v3', choice);
+  }
   const [reforgedProfile, setReforgedProfile] = useState<ReforgedProfile | null>(null);
   const [reforgedProfileLoaded, setReforgedProfileLoaded] = useState(false);
   const [reforgedProfileLoading, setReforgedProfileLoading] = useState(false);
@@ -766,18 +774,14 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
   }, [view, kalismorCharactersLoaded, kalismorLoading]);
 
   useEffect(() => {
-    if (view !== 'reforged') return;
-
+    if (view !== 'reforged' || browserMode) return;
     detectLocalReforgedAccount()
       .then((account) => setReforgedAccount(account))
       .catch(() => setReforgedAccount(null));
-    getReforgedMacRuntime()
-      .then((runtime) => setReforgedMacRuntime(runtime))
-      .catch(() => setReforgedMacRuntime(null));
-  }, [view, reforgedCheck?.installDir]);
+  }, [view, browserMode, reforgedCheck?.installDir]);
 
   useEffect(() => {
-    if (view !== 'reforged') return;
+    if (view !== 'reforged' || browserMode) return;
 
     const installDir = reforgedAccount?.installDir;
     if (!installDir || checkingReforgedFiles || repairingReforgedFiles) return;
@@ -793,6 +797,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
       })
       .finally(() => setCheckingReforgedManifest(false));
   }, [
+    browserMode,
     checkingReforgedFiles,
     reforgedAccount?.installDir,
     repairingReforgedFiles,
@@ -1079,44 +1084,6 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
     }
   }
 
-  async function chooseWoWSiliconShortcut() {
-    setChoosingWoWSiliconShortcut(true);
-    setReforgedError(null);
-    try {
-      const exportDirectory = await getRecentWoWSiliconShortcutDirectory().catch(() => null);
-      const selected = await openDialog({
-        title: 'Choose the WoWSilicon shortcut exported for Reforged',
-        defaultPath: exportDirectory ?? undefined,
-        directory: false,
-        multiple: false,
-        filters: [{ name: 'Apple Shortcut', extensions: ['shortcut'] }]
-      });
-      if (!selected || Array.isArray(selected)) return;
-      setReforgedMacRuntime(await setReforgedMacShortcut(selected));
-    } catch (err) {
-      setReforgedError(err instanceof Error ? err.message : String(err || 'Unable to save the WoWSilicon shortcut.'));
-    } finally {
-      setChoosingWoWSiliconShortcut(false);
-    }
-  }
-
-  async function openWoWSiliconForRuntimeUpdates() {
-    setReforgedError(null);
-    try {
-      await openWoWSilicon();
-    } catch (err) {
-      setReforgedError(err instanceof Error ? err.message : String(err || 'Unable to open WoWSilicon.'));
-    }
-  }
-
-  async function openOrGetWoWSilicon() {
-    if (reforgedMacRuntime?.appInstalled) {
-      await openWoWSiliconForRuntimeUpdates();
-      return;
-    }
-    await openExternal('https://wowsilicon.github.io/');
-  }
-
   async function refreshReforgedAccount() {
     try {
       setReforgedAccount(await detectLocalReforgedAccount());
@@ -1200,7 +1167,34 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
     }
   }
 
+  async function launchReforgedBrowser() {
+    setLaunchingReforged(true);
+    setReforgedError(null);
+    try {
+      const existing = await WebviewWindow.getByLabel('reforged-browser');
+      if (existing) {
+        await existing.show();
+        await existing.setFocus();
+        return;
+      }
+      const url = await withFreshSession(requestReforgedBrowserLaunch);
+      const browser = new WebviewWindow('reforged-browser', {
+        url, title: 'Aethro: Reforged', width: 1440, height: 900,
+        minWidth: 800, minHeight: 600, center: true, resizable: true
+      });
+      await new Promise<void>((resolve, reject) => {
+        void browser.once('tauri://created', () => resolve());
+        void browser.once('tauri://error', () => reject(new Error('Unable to create the Reforged browser window.')));
+      });
+    } catch (err) {
+      setReforgedError(err instanceof Error ? err.message : 'Unable to open Reforged in PAL.');
+    } finally {
+      setLaunchingReforged(false);
+    }
+  }
+
   async function launchReforgedClient(skipPasswordCheck = false) {
+    if (reforgedPlatform !== 'windows') return;
     setLaunchingReforged(true);
     setReforgedError(null);
 
@@ -1477,18 +1471,15 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
       ? reforgedManifestUpdate.updateAvailable
       : reforgedInstallState === 'needsUpdate' || (reforgedCheck !== null && !reforgedCheck.ready));
     const reforgedPrimaryAction = hasReforgedUpdate ? repairReforgedFiles : launchReforgedClient;
-    const reforgedPrimaryLabel = reforgedMacRuntime?.supported && !reforgedMacRuntime.appleSilicon
-      ? 'Mac not supported'
-      : hasReforgedUpdate
-        ? repairingReforgedFiles ? 'Updating...' : 'Update'
-        : checkingReforgedManifest
-          ? 'Checking manifest…'
-          : reforgedManifestUpdate === null
-            ? 'Check manifest'
-          : reforgedMacRuntime?.supported && !reforgedMacRuntime.launchShortcut
-            ? 'Connect WoWSilicon profile'
-            : launchingReforged ? 'Opening...' : 'Play Reforged';
-    const reforgedMacReady = Boolean(reforgedMacRuntime?.supported && reforgedMacRuntime.appleSilicon && reforgedMacRuntime.appInstalled && reforgedMacRuntime.launchShortcut);
+    const reforgedPrimaryLabel = hasReforgedUpdate
+      ? repairingReforgedFiles ? 'Updating...' : 'Update'
+      : checkingReforgedManifest ? 'Checking manifest…'
+      : reforgedManifestUpdate === null ? 'Check manifest'
+      : launchingReforged ? 'Opening...' : 'Play Reforged';
+    const clientSelector = <section className="blade-runtime-card"><div className="blade-card-heading"><h2>Play your way</h2></div><div className="patch-actions">
+      {reforgedPlatform === 'windows' && <button className={browserMode ? 'secondary' : undefined} aria-pressed={!browserMode} disabled={launchingReforged || repairingReforgedFiles || choosingReforgedFolder} onClick={() => chooseReforgedClient('windows')}>Windows client</button>}
+      <button className={browserMode ? undefined : 'secondary'} aria-pressed={browserMode} disabled={launchingReforged || repairingReforgedFiles || choosingReforgedFolder} onClick={() => chooseReforgedClient('browser')}>Browser client</button>
+    </div><p>{browserMode ? 'Play in an integrated PAL game window.' : 'Download and play the native Windows client.'}</p></section>;
     const reforgedClientReady = Boolean(hasReforgedClient && updatesReady);
     const reforgedPasswordDialog = reforgedPasswordDialogOpen ? (
       <div className="hub-dialog-backdrop">
@@ -1553,12 +1544,12 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
     </div>;
 
     return (
-      <GameHub key="reforged" game={activeGame!} player={home.user.displayName} avatarUrl={home.user.avatarUrl} news={news.filter(item => item.feedId === 'aethro-reforged')} initialTab={homeHubTab} reforgedMacMode={Boolean(reforgedMacRuntime?.supported)} staffAccess={gameStaffAccess('aethro-reforged')} staffPanel={reforgedStaffPanel} onOpenStaff={() => document.getElementById('staff-player-query')?.focus()}
+      <GameHub key="reforged" game={activeGame!} player={home.user.displayName} avatarUrl={home.user.avatarUrl} news={news.filter(item => item.feedId === 'aethro-reforged')} initialTab={homeHubTab} staffAccess={gameStaffAccess('aethro-reforged')} staffPanel={reforgedStaffPanel} onOpenStaff={() => document.getElementById('staff-player-query')?.focus()}
         onHome={returnToLauncherHome} library={renderGameLibrary()} openExternal={openExternal} showDetails={showDetails} onDetails={() => setShowDetails(value => !value)}
-        primary={{ label: !hasReforgedDestination ? 'Choose install folder' : hasReforgedUpdate ? reforgedPrimaryLabel : !hasReforgedClient ? 'Install Reforged' : reforgedPrimaryLabel,
-          tab: reforgedMacRuntime?.supported && reforgedMacRuntime.appleSilicon && hasReforgedClient && !reforgedMacRuntime.launchShortcut && manifestMatchesVerifiedInstall ? 'settings' : undefined,
-          disabled: launchingReforged || repairingReforgedFiles || checkingReforgedFiles || checkingReforgedManifest || choosingReforgedFolder || Boolean(reforgedMacRuntime?.supported && !reforgedMacRuntime.appleSilicon),
+        primary={{ label: browserMode ? launchingReforged ? 'Opening…' : 'Play in Browser' : !hasReforgedDestination ? 'Choose install folder' : hasReforgedUpdate ? reforgedPrimaryLabel : !hasReforgedClient ? 'Install Reforged' : reforgedPrimaryLabel,
+          disabled: launchingReforged || reforgedPlatform === null || (!browserMode && (repairingReforgedFiles || checkingReforgedFiles || checkingReforgedManifest || choosingReforgedFolder)),
           action: () => {
+            if (browserMode) { void launchReforgedBrowser(); return; }
             if (!hasReforgedDestination) {
               void chooseReforgedFolder();
               return;
@@ -1575,31 +1566,20 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
               void refreshReforgedManifestStatus();
               return;
             }
-            if (reforgedMacRuntime?.supported && !reforgedMacRuntime.launchShortcut) {
-              if (manifestMatchesVerifiedInstall) return;
-              if (reforgedMacRuntime.appInstalled) void openWoWSiliconForRuntimeUpdates();
-              else void openExternal('https://wowsilicon.github.io/');
-              return;
-            }
             void reforgedPrimaryAction();
           } }}
-        status={repairingReforgedFiles ? `Updating · ${progressPercent}%` : hasReforgedUpdate ? 'Update available' : hasReforgedClient ? 'Client installed' : 'Setup required'}
-        music={renderHubMusic()} notice={<>{renderLauncherUpdateNotice()}{reforgedError && <p className="error">{reforgedError}</p>}</>} dialog={reforgedPasswordDialog}
+        status={browserMode ? 'Browser client' : repairingReforgedFiles ? `Updating · ${progressPercent}%` : hasReforgedUpdate ? 'Update available' : hasReforgedClient ? 'Client installed' : 'Setup required'}
+        music={renderHubMusic()} notice={<>{renderLauncherUpdateNotice()}{reforgedError && <p className="error">{reforgedError}</p>}</>} dialog={browserMode ? null : reforgedPasswordDialog}
         overview={(navigate) => <div className="blade-reforged">
+          {clientSelector}
           <section className="blade-reforged-news"><div className="blade-card-heading"><h2>Reforged news</h2><button onClick={() => navigate('news')}>All updates →</button></div>{news.filter(item => item.feedId === 'aethro-reforged').slice(0, 3).map(item => <button className="blade-reforged-news-item" key={item.id} onClick={() => void openExternal(item.url)}><span><small>{item.source === 'forum' ? 'Community forums' : item.feedName} · {formatDate(item.publishedAt)}</small><strong>{item.title}</strong><em>{item.summary}</em></span><ArrowUpRight size={15} /></button>)}{!news.some(item => item.feedId === 'aethro-reforged') && <p>Aethro: Reforged announcements will appear here.</p>}</section>
-          <div className="blade-status-row">
-            <div className="blade-status-tile"><span className={`blade-check${reforgedClientReady ? '' : ' needs-action'}`}>{reforgedClientReady ? '✓' : '!'}</span><span><strong>{reforgedClientReady ? 'Client Ready' : 'Client Setup'}</strong><small>{reforgedClientReady ? 'Reforged 3.3.5a' : hasReforgedUpdate ? 'Update available' : hasReforgedClient ? 'Checking manifest' : hasReforgedDestination ? 'Install required' : 'Choose install folder'}</small></span></div>
-            <div className="blade-status-tile blade-mac-status"><span className={`blade-check${reforgedMacReady ? '' : ' needs-action'}`}>{reforgedMacReady ? '✓' : '!'}</span><span><strong>{reforgedMacRuntime?.supported ? reforgedMacReady ? 'Mac Ready' : 'Mac Setup' : 'Mac Runtime'}</strong><small>{reforgedMacRuntime?.supported ? !reforgedMacRuntime.appleSilicon ? 'Apple Silicon required' : reforgedMacReady ? 'WoWSilicon' : reforgedMacRuntime.launchShortcut ? 'WoWSilicon linked' : 'Connect WoWSilicon' : 'macOS only'}</small></span></div>
-            <div className="blade-status-tile"><span className={`blade-check${activeGame?.status === 'online' ? '' : ' needs-action'}`}>{activeGame?.status === 'online' ? '✓' : '!'}</span><span><strong>Realm {activeGame?.status === 'online' ? 'Online' : activeGame?.status || 'Unknown'}</strong><small>Aethro · Reforged</small></span></div>
-          </div>
-          <div className={`blade-reforged-lower${reforgedMacRuntime?.supported ? ' blade-reforged-mac-panel' : ''}`}>
-            <section className="blade-runtime-card"><div className="blade-card-heading"><h2>{reforgedMacRuntime?.supported ? 'WoWSilicon profile' : 'Reforged client'}</h2><button onClick={() => void refreshReforgedAccount()} disabled={reforgedProfileLoading}>{reforgedProfileLoading ? 'Refreshing…' : 'Refresh'}</button></div><div className="blade-runtime-identity"><span className="blade-apple-mark" aria-hidden="true">{reforgedMacRuntime?.supported ? <AppleIcon size={36} /> : 'A'}</span><div><strong className="blade-runtime-title">Reforged · 3.3.5a</strong><p className="blade-runtime-meta">{reforgedMacRuntime?.launchShortcut ? reforgedMacRuntime.launchShortcutName || 'WoWSilicon profile linked' : reforgedMacRuntime?.supported && reforgedMacRuntime.appInstalled && !reforgedMacRuntime.shortcutExportSupported ? `WoWSilicon ${reforgedMacRuntime.appVersion || ''} · update it to export a launcher shortcut` : reforgedMacRuntime?.supported && reforgedMacRuntime.appInstalled ? 'WoWSilicon is ready. Connect Reforged in Client settings.' : reforgedMacRuntime?.supported ? 'Install WoWSilicon, then connect Reforged in Client settings.' : 'Reforged files are checked against the current update list.'}</p></div><span className={`blade-runtime-ready${reforgedClientReady ? '' : ' is-pending'}`}>{reforgedClientReady ? '✓' : '!'}</span><button className="blade-runtime-settings" onClick={() => navigate('settings')}>Client settings <span>›</span></button></div><div className="blade-progress-track" aria-label="Client verification progress"><span style={{ width: `${progressPercent}%` }} /></div><div className="blade-runtime-foot"><span>{reforgedProgress?.message || (reforgedClientReady ? 'Up to date · Files verified' : hasReforgedUpdate ? 'Update available · Reforged 3.3.5a' : hasReforgedClient ? 'Ready to check files' : progressDetail)}</span><button onClick={() => hasReforgedUpdate ? void repairReforgedFiles() : navigate('downloads')}>{hasReforgedUpdate ? repairingReforgedFiles ? 'Updating…' : 'Update Reforged →' : 'View downloads →'}</button></div></section>
-          </div>
+          {!browserMode && <section className="blade-runtime-card"><div className="blade-card-heading"><h2>Windows client</h2><button onClick={() => navigate('settings')}>Client settings →</button></div><div className="blade-progress-track"><span style={{width: `${progressPercent}%`}} /></div><p>{reforgedProgress?.message || (reforgedClientReady ? 'Files verified' : progressDetail)}</p><button onClick={() => navigate('downloads')}>View downloads →</button></section>}
+          {browserMode && <section className="blade-runtime-card"><div className="blade-card-heading"><h2>Integrated browser</h2></div><p>Use your Aethro account to open Reforged inside PAL.</p></section>}
         </div>}
-        downloads={<div className="hub-downloads-content"><article className="hub-download-item"><div><span className="hub-kicker">REFORGED CLIENT</span><h3>{hasReforgedUpdate ? 'Update available' : reforgedInstallState === 'checking' ? 'Checking manifest' : hasReforgedClient ? updatesReady ? 'Up to date' : 'Installed' : 'Not installed'}</h3><p>{reforgedProgress?.message || progressDetail}</p></div><div className="hub-download-progress"><div className="blade-progress-track"><span style={{ width: `${progressPercent}%` }} /></div><div className="blade-progress-label"><span>{reforgedProgress?.currentFile || (reforgedCheck ? `${reforgedCheck.okFiles}/${reforgedCheck.totalFiles} files verified` : statusMessage)}</span><strong>{progressPercent}%</strong></div></div><div className="hub-download-actions"><button className="secondary" onClick={() => void verifyReforgedFiles()} disabled={!hasReforgedDestination || checkingReforgedFiles || repairingReforgedFiles}>{checkingReforgedFiles ? 'Checking…' : 'Check all files'}</button><button onClick={() => void repairReforgedFiles()} disabled={!hasReforgedDestination || checkingReforgedFiles || repairingReforgedFiles}>{repairingReforgedFiles ? 'Updating…' : hasReforgedClient ? 'Install update / repair' : 'Install Reforged'}</button></div></article>{reforgedMacRuntime?.supported && <article className="hub-download-item hub-runtime-item"><div><span className="hub-kicker">MAC RUNTIME</span><h3>WoWSilicon</h3><p>WoWSilicon manages Wine and graphics-runtime updates separately from Reforged game files.</p></div><button className="secondary" onClick={() => void openOrGetWoWSilicon()}>{reforgedMacRuntime.appInstalled ? 'Open WoWSilicon' : 'Get WoWSilicon'}</button></article>}</div>}
+        downloads={browserMode ? <div className="hub-downloads-content"><article className="hub-download-item"><div><h3>Browser downloads</h3><p>Asset streaming is managed in the game window. Launcher-managed downloads are not connected yet.</p></div></article></div> : <div className="hub-downloads-content"><article className="hub-download-item"><div><span className="hub-kicker">REFORGED CLIENT</span><h3>{hasReforgedUpdate ? 'Update available' : reforgedInstallState === 'checking' ? 'Checking manifest' : hasReforgedClient ? updatesReady ? 'Up to date' : 'Installed' : 'Not installed'}</h3><p>{reforgedProgress?.message || progressDetail}</p></div><div className="hub-download-progress"><div className="blade-progress-track"><span style={{ width: `${progressPercent}%` }} /></div><div className="blade-progress-label"><span>{reforgedProgress?.currentFile || (reforgedCheck ? `${reforgedCheck.okFiles}/${reforgedCheck.totalFiles} files verified` : statusMessage)}</span><strong>{progressPercent}%</strong></div></div><div className="hub-download-actions"><button className="secondary" onClick={() => void verifyReforgedFiles()} disabled={!hasReforgedDestination || checkingReforgedFiles || repairingReforgedFiles}>{checkingReforgedFiles ? 'Checking…' : 'Check all files'}</button><button onClick={() => void repairReforgedFiles()} disabled={!hasReforgedDestination || checkingReforgedFiles || repairingReforgedFiles}>{repairingReforgedFiles ? 'Updating…' : hasReforgedClient ? 'Install update / repair' : 'Install Reforged'}</button></div></article></div>}
         summary={<div className="hub-roster">{reforgedProfileLoading ? <p>Loading characters…</p> : reforgedProfile?.characters.length ? reforgedProfile.characters.slice(0, 5).map(character => <div className="hub-character" key={character.id}><span className="hub-character-initial">{character.name.slice(0, 1)}</span><div><strong>{character.name}</strong><small>Level {character.level} · {character.online ? 'Online' : 'Offline'}</small></div></div>) : <p>Your characters will appear here when your account is connected and your roster is available.</p>}</div>}
       >
-        <section className="reforged-layout">
+        {browserMode ? <section className="reforged-layout"><div className="panel">{clientSelector}<p>Browser settings and asset management will use this client.</p></div></section> : <section className="reforged-layout">
           <div className="panel">
             <div className="panel-heading">
               <h2>Client</h2>
@@ -1643,40 +1623,10 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
               <button onClick={repairReforgedFiles} disabled={repairingReforgedFiles || checkingReforgedFiles || !hasReforgedDestination}>
                 {repairingReforgedFiles ? 'Setting up...' : 'Install / Repair Setup'}
               </button>
-              <button className={hasReforgedUpdate ? undefined : 'secondary'} onClick={() => void reforgedPrimaryAction()} disabled={launchingReforged || repairingReforgedFiles || checkingReforgedFiles || !hasReforgedDestination || Boolean(reforgedMacRuntime?.supported && !reforgedMacRuntime.launchShortcut)}>
-                {checkingReforgedFiles ? 'Checking...' : reforgedMacRuntime?.supported && !reforgedMacRuntime.launchShortcut ? 'Connect WoWSilicon profile first' : reforgedPrimaryLabel}
+              <button className={hasReforgedUpdate ? undefined : 'secondary'} onClick={() => void reforgedPrimaryAction()} disabled={launchingReforged || repairingReforgedFiles || checkingReforgedFiles || !hasReforgedDestination}>
+                {checkingReforgedFiles ? 'Checking...' : reforgedPrimaryLabel}
               </button>
             </div>
-
-            {reforgedMacRuntime?.supported && (
-              <div className="reforged-mac-runtime">
-                <div className="panel-heading">
-                  <h2>WoWSilicon profile</h2>
-                  <span>{reforgedMacRuntime.appleSilicon ? 'Apple Silicon' : 'Apple Silicon required'}</span>
-                </div>
-                <p>
-                  {!reforgedMacRuntime.appleSilicon
-                    ? 'WoWSilicon needs an Apple Silicon Mac.'
-                    : reforgedMacRuntime.launchShortcut
-                    ? `Connected. Play will open Reforged with “${reforgedMacRuntime.launchShortcutName || 'your saved shortcut'}”.`
-                    : 'Finish the steps below once. After that, Play will open Reforged from here.'}
-                </p>
-                <ol className="hub-setup-steps">
-                  <li className={updatesReady ? 'step-done' : ''}><span>1</span><div><strong>Verify the Reforged client</strong><small>{updatesReady ? 'Client verified against the current manifest.' : 'Install the client, then the launcher checks it against the manifest.'}</small></div></li>
-                  <li className={reforgedMacRuntime.launchShortcut ? 'step-done' : ''}><span>2</span><div><strong>Choose the Reforged game folder</strong><small>In WoWSilicon, choose the Wrath 3.3.5a profile and set Game Folder to {reforgedAccount?.installDir || 'the Reforged folder shown below'}, then select Patch.</small></div></li>
-                  <li className={reforgedMacRuntime.launchShortcut ? 'step-done' : ''}><span>3</span><div><strong>Export and import its launch shortcut</strong><small>{reforgedMacRuntime.shortcutExportSupported ? 'In WoWSilicon open Options → General, scroll to Launch Shortcut, then choose Create Shortcut… → Create. Add it in Apple Shortcuts, return here, and choose the exported .shortcut file below.' : `WoWSilicon ${reforgedMacRuntime.appVersion || 'currently installed'} does not include shortcut export. Open WoWSilicon → Options → General, scroll to Check for Updates… and update to 3.2.2 or newer. Then create the shortcut from Options → General → Launch Shortcut.`} The file chooser opens in WoWSilicon’s recent export folder.</small></div></li>
-                </ol>
-                <div className="patch-actions">
-                  <button className="secondary" onClick={() => void openOrGetWoWSilicon()} disabled={!reforgedMacRuntime.appleSilicon}>
-                    {reforgedMacRuntime.appInstalled ? 'Open WoWSilicon' : 'Get WoWSilicon'}
-                  </button>
-                  <button onClick={chooseWoWSiliconShortcut} disabled={!reforgedMacRuntime.appleSilicon || !reforgedMacRuntime.shortcutExportSupported || choosingWoWSiliconShortcut || !reforgedMacRuntime.appInstalled || !reforgedAccount?.isClientInstalled}>
-                    {choosingWoWSiliconShortcut ? 'Choosing…' : reforgedMacRuntime.launchShortcut ? 'Change launch shortcut' : 'Import Reforged shortcut'}
-                  </button>
-                </div>
-                <small>WoWSilicon handles Wine and graphics updates. Update and verify Reforged here. Reforged repairs won’t touch WoWSilicon’s runtime files. This test build isn’t signed, so macOS may ask you to approve it the first time you open it or use its shortcut.</small>
-              </div>
-            )}
 
             {reforgedError && <p className="error">{reforgedError}</p>}
 
@@ -1714,7 +1664,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
             <div className="reforged-roster-box"><span className="eyebrow">Install folder</span><strong>{reforgedAccount?.installDir || 'No folder selected'}</strong><p>{hasReforgedClient ? 'Reforged updates and file checks use this folder.' : reforgedAccount?.message || 'Choose a folder to install Reforged.'}</p></div>
             <div className="reforged-roster-box"><span className="eyebrow">File check</span><strong>{checkingReforgedManifest ? 'Checking files…' : reforgedManifestUpdate ? reforgedManifestUpdate.updateAvailable ? 'Update available' : 'Files are up to date' : 'Not checked yet'}</strong><p>The launcher checks Reforged against the current update list before changing any files.</p></div>
           </div>
-        </section>
+        </section>}
       </GameHub>
     );
   }

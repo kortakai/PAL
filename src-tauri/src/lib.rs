@@ -3505,6 +3505,9 @@ async fn open_reforged_client(
     access_token: String,
     sso_protocol: Option<u32>,
 ) -> Result<String, String> {
+    if !cfg!(target_os = "windows") {
+        return Err("Use the Reforged browser client on this platform.".to_string());
+    }
     let install_dir = required_reforged_install_dir(&app_handle)?;
     let manifest = load_reforged_manifest().await?;
     prepare_reforged_install_for_launch(&install_dir)?;
@@ -4105,6 +4108,11 @@ fn launch_placeholder(game_id: String) -> Result<String, String> {
     Ok(format!("Launch flow placeholder for {game_id}"))
 }
 
+#[tauri::command]
+fn reforged_platform() -> &'static str {
+    std::env::consts::OS
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -4122,6 +4130,7 @@ pub fn run() {
             hash_file,
             check_shadows_install,
             repair_shadows_install,
+            reforged_platform,
             check_reforged_install,
             check_reforged_manifest_update,
             repair_reforged_install,
