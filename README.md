@@ -52,24 +52,18 @@ See `docs/API_CONTRACT.md`.
 npm run tauri build
 ```
 
-### Linux Reforged runtime
+### Reforged in PAL v3.0.0
 
-The Linux `.deb` and `.rpm` packages declare Wine as a package dependency. Installing the
-launcher through the distribution package installer therefore installs the Wine runtime with
-the launcher, rather than requiring players to configure Lutris or a separate Wine prefix.
-Reforged uses its own launcher-managed Wine prefix and starts `Wow.exe` through Wine
-automatically. The AppImage cannot declare distribution dependencies, so it still requires
-Wine to be installed by the player.
+Windows players can choose the native x64 client or the embedded browser. macOS (Apple Silicon and Intel) and Linux use the embedded browser. Native WoWSilicon and Wine are no longer packaged or offered. Existing game installations are not deleted; compatible MPQ files may be imported and verified.
 
-For an Apple Silicon macOS package that includes WoWSilicon, prepare the pinned upstream app and matching GPL-3.0 source before building:
+The browser supports Quick Play, Play & Download and Download Before Playing, a persistent archive cache, and the integrated addon manager. The browser site and server bridge must be deployed with their matching v3 changes before testing the integrated client. See [browser storage](docs/reforged-browser-storage.md).
+
+Build Apple Silicon and Intel macOS installers without any bundled game runtime:
 
 ```bash
-npm run prepare:wowsilicon:macos
-npm run tauri build -- --target aarch64-apple-darwin --config src-tauri/tauri.wowsilicon.conf.json
+npm run tauri build -- --target aarch64-apple-darwin
+npm run tauri build -- --target x86_64-apple-darwin
 ```
-
-This test package is unsigned. macOS will require users to approve its first open; the launcher does not bypass Gatekeeper or remove quarantine. First-time Reforged setup still includes creating and importing the WoWSilicon profile shortcut. Public releases should be signed and notarized once Apple Developer ID access is available.
-
 
 ## Aethro OAuth login
 

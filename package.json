@@ -1,13 +1,12 @@
 {
   "name": "play-aethro-launcher",
-  "version": "2.5.8",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "prepare:wowsilicon:macos": "node scripts/prepare-wowsilicon-macos.mjs",
     "manifest:shadows": "node scripts/generate-shadows-manifest.mjs",
     "tauri": "tauri"
   },
