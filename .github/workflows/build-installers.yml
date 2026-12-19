@@ -10,18 +10,41 @@ on:
   push:
     branches:
       - 'feature/pal-v3'
+      - main
     paths:
       - '.github/workflows/build-installers.yml'
     tags:
       - 'app-v*'
 
 jobs:
+  prepare-v3-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[publish-app-v3.0.0]')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Create release tag and draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: app-v3.0.0
+        run: |
+          set -euo pipefail
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" > tag.json 2>/dev/null; then
+            test "$(jq -r .object.sha tag.json)" = "$GITHUB_SHA"
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
+          fi
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Play Aethro Launcher v3.0.0" --notes "Play Aethro Launcher v3.0.0: Reforged native and browser clients, shared archive cache, and addon management."
+          fi
   build:
+    needs: prepare-v3-release
+    if: always() && (needs.prepare-v3-release.result == 'success' || (needs.prepare-v3-release.result == 'skipped' && github.ref != 'refs/heads/main') || (needs.prepare-v3-release.result == 'skipped' && github.event_name == 'workflow_dispatch'))
     name: ${{ matrix.label }}
     permissions:
       contents: write
     env:
-      RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/app-v') && github.ref_name || inputs.release_tag }}
+      RELEASE_TAG: ${{ needs.prepare-v3-release.result == 'success' && 'app-v3.0.0' || startsWith(github.ref, 'refs/tags/app-v') && github.ref_name || inputs.release_tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -207,7 +230,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           args: ${{ matrix.args }}
-          releaseDraft: false
+          releaseDraft: ${{ needs.prepare-v3-release.result == 'success' }}
           prerelease: false
           tagName: ${{ env.RELEASE_TAG }}
           releaseName: ${{ env.RELEASE_TAG != '' && 'Play Aethro Launcher v__VERSION__' || '' }}
@@ -218,8 +241,8 @@ jobs:
 
   repair-updater-json:
     name: Repair updater JSON
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/app-v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    needs: [build, prepare-v3-release]
+    if: always() && needs.build.result == 'success' && (needs.prepare-v3-release.result == 'success' || startsWith(github.ref, 'refs/tags/app-v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -228,7 +251,7 @@ jobs:
       - name: Rebuild latest.json with every platform
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ startsWith(github.ref, 'refs/tags/app-v') && github.ref_name || inputs.release_tag }}
+          TAG: ${{ needs.prepare-v3-release.result == 'success' && 'app-v3.0.0' || startsWith(github.ref, 'refs/tags/app-v') && github.ref_name || inputs.release_tag }}
         run: |
           set -euo pipefail
 
@@ -296,7 +319,7 @@ jobs:
           const latest = {
             version,
             notes: 'Play Aethro Launcher build. Download the installer for your operating system from the assets below.',
-            pub_date: release.publishedAt,
+            pub_date: release.publishedAt || new Date().toISOString(),
             platforms: {
               'darwin-x86_64': platform(darwinX64),
               'darwin-x86_64-app': platform(darwinX64),
@@ -320,3 +343,9 @@ jobs:
             -y || true
           gh release upload "$TAG" latest.json \
             --repo "$GITHUB_REPOSITORY"
+
+      - name: Publish complete PAL v3 release
+        if: needs.prepare-v3-release.result == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit app-v3.0.0 --repo "$GITHUB_REPOSITORY" --draft=false --latest
