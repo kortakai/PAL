@@ -2326,8 +2326,10 @@ async fn download_manifest_file(
         .to_string_lossy();
     let temp_path = file_path.with_file_name(format!("{file_name}.download"));
     let expected_size = manifest_file.size_bytes;
+    let browser_download = progress.as_ref().is_some_and(|p| p.event_name == "reforged-browser-progress");
 
     for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+        if browser_download && browser_pause_requested() { return Err(BROWSER_PAUSED.into()); }
         let mut resume_at = temp_path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
 
         if let Some(expected_size) = expected_size {
@@ -2364,7 +2366,13 @@ async fn download_manifest_file(
             request = request.header(reqwest::header::RANGE, format!("bytes={resume_at}-"));
         }
 
-        let mut response = match request.send().await {
+        let response_result = if browser_download {
+            tokio::select! {
+                result = request.send() => result,
+                _ = wait_for_browser_pause() => return Err(BROWSER_PAUSED.into()),
+            }
+        } else { request.send().await };
+        let mut response = match response_result {
             Ok(response) => response,
             Err(err) => {
                 if attempt == DOWNLOAD_MAX_ATTEMPTS {
@@ -2432,7 +2440,17 @@ async fn download_manifest_file(
         let mut stream_error = None;
 
         loop {
-            match response.chunk().await {
+            let chunk_started = Instant::now();
+            let result = if browser_download {
+                tokio::select! {
+                    result = response.chunk() => result,
+                    _ = wait_for_browser_pause() => {
+                        temp_file.flush().await.map_err(|e| e.to_string())?;
+                        return Err(BROWSER_PAUSED.into());
+                    }
+                }
+            } else { response.chunk().await };
+            match result {
                 Ok(Some(chunk)) => {
                     downloaded += chunk.len() as u64;
                     if let Some(expected_size) = expected_size {
@@ -2449,6 +2467,20 @@ async fn download_manifest_file(
                         format!("Unable to write download for {}: {e}", manifest_file.path)
                     })?;
 
+                    if browser_download {
+                        let rate = BROWSER_RATE.load(std::sync::atomic::Ordering::Relaxed);
+                        if rate > 0 {
+                            let delay = Duration::from_secs_f64(chunk.len() as f64 / rate as f64)
+                                .saturating_sub(chunk_started.elapsed());
+                            tokio::select! {
+                                _ = sleep(delay) => {},
+                                _ = wait_for_browser_pause() => {
+                                    temp_file.flush().await.map_err(|e| e.to_string())?;
+                                    return Err(BROWSER_PAUSED.into());
+                                }
+                            }
+                        }
+                    }
                     if let Some(progress) = progress.as_ref() {
                         if downloaded.saturating_sub(last_emit) >= 8 * 1024 * 1024 {
                             last_emit = downloaded;
@@ -3104,6 +3136,8 @@ async fn check_reforged_manifest_update(
 async fn repair_reforged_install(
     app_handle: tauri::AppHandle,
 ) -> Result<ModpackCheckResult, String> {
+    let _archive_guard = BROWSER_DOWNLOAD.get_or_init(|| Mutex::new(())).try_lock()
+        .map_err(|_| "Pause browser downloads before repairing the Windows client.")?;
     append_install_repair_log(&app_handle, "Reforged", "start", "Install / repair requested");
     let install_dir = required_reforged_install_dir(&app_handle)?;
     let manifest = load_reforged_manifest().await?;
@@ -3233,6 +3267,15 @@ async fn repair_reforged_install(
             downloaded_bytes,
             total_download_bytes,
         );
+        let reused = if manifest_file.path.starts_with("Data/") && manifest_file.path.to_ascii_lowercase().ends_with(".mpq") {
+            let root = browser_archive_root(&app_handle, &manifest_file.sha256)?;
+            if browser_archive_ready(&root, manifest_file)? {
+                reuse_archive(root, install_dir.clone(), (*manifest_file).clone()).await?
+            } else { false }
+        } else { false };
+        if reused {
+            downloaded_bytes += manifest_file.size_bytes.unwrap_or(0);
+        } else {
         downloaded_bytes += download_manifest_file(
             &client,
             &install_dir,
@@ -3259,6 +3302,7 @@ async fn repair_reforged_install(
             );
             error
         })?;
+        }
         append_install_repair_log(
             &app_handle,
             "Reforged",
@@ -4112,6 +4156,159 @@ fn launch_placeholder(game_id: String) -> Result<String, String> {
 // Browser archive cache is intentionally independent of the webview's evictable
 // IndexedDB. A complete verified archive is immutable under its manifest hash.
 static BROWSER_DOWNLOAD: OnceLock<Mutex<()>> = OnceLock::new();
+static BROWSER_PAUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BROWSER_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const BROWSER_PAUSED: &str = "Browser download paused. Partial files are retained.";
+
+fn browser_pause_requested() -> bool {
+    BROWSER_PAUSE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+async fn wait_for_browser_pause() {
+    while !browser_pause_requested() { sleep(Duration::from_millis(200)).await; }
+}
+
+#[tauri::command]
+fn reforged_browser_pause() {
+    BROWSER_PAUSE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn reforged_browser_rate(kib_per_second: u64) -> Result<(), String> {
+    if kib_per_second > 1024 * 1024 { return Err("Invalid download speed limit.".into()); }
+    BROWSER_RATE.store(kib_per_second * 1024, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+fn browser_cache_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?
+        .join("reforged-browser").join("archives"))
+}
+
+// Reuse bytes without hard-linking mutable Windows files to the immutable cache.
+// The staging copy is verified independently before replacing a destination.
+fn copy_verified_archive(source_root: &Path, dest_root: &Path, file: &ShadowsManifestFile) -> Result<bool, String> {
+    if !is_real_sha256(&file.sha256) { return Ok(false); }
+    let source = safe_join(source_root, &file.path)?;
+    let dest = safe_join(dest_root, &file.path)?;
+    let source_base = match source_root.canonicalize() { Ok(p) => p, Err(_) => return Ok(false) };
+    let source = match source.canonicalize() { Ok(p) if p.starts_with(&source_base) => p, _ => return Ok(false) };
+    if !source.metadata().ok().is_some_and(|m| m.is_file() && Some(m.len()) == file.size_bytes) {
+        return Ok(false);
+    }
+    if dest.canonicalize().ok().as_ref() == Some(&source) { return Ok(false); }
+    fs::create_dir_all(dest.parent().ok_or("Invalid archive destination.")?).map_err(|e| e.to_string())?;
+    let dest_base = dest_root.canonicalize().map_err(|e| e.to_string())?;
+    if !dest.parent().ok_or("Invalid archive destination.")?.canonicalize().map_err(|e| e.to_string())?.starts_with(&dest_base) {
+        return Err("Archive destination escaped its storage folder.".into());
+    }
+    let temp = dest.with_file_name(format!(".pal-import-{}", generate_uuid_v4()));
+    let result = (|| -> Result<bool, String> {
+        let mut input = File::open(&source).map_err(|e| e.to_string())?;
+        let mut output = OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| e.to_string())?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0_u8; 1024 * 1024];
+        let mut size = 0_u64;
+        loop {
+            let n = input.read(&mut buffer).map_err(|e| e.to_string())?;
+            if n == 0 { break; }
+            size += n as u64;
+            if Some(size) > file.size_bytes { return Ok(false); }
+            output.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
+            hasher.update(&buffer[..n]);
+        }
+        output.sync_all().map_err(|e| e.to_string())?;
+        drop(output);
+        if Some(size) != file.size_bytes || !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(&file.sha256) {
+            return Ok(false);
+        }
+        // Do not remove an existing archive before the verified staging file exists.
+        if dest.exists() {
+            let backup = dest.with_file_name(format!(".pal-replaced-{}", generate_uuid_v4()));
+            fs::rename(&dest, &backup).map_err(|e| e.to_string())?;
+            if let Err(error) = fs::rename(&temp, &dest) {
+                let _ = fs::rename(&backup, &dest);
+                return Err(error.to_string());
+            }
+            let _ = fs::remove_file(backup);
+        } else { fs::rename(&temp, &dest).map_err(|e| e.to_string())?; }
+        Ok(true)
+    })();
+    let _ = fs::remove_file(&temp);
+    result
+}
+
+async fn reuse_archive(source: PathBuf, dest: PathBuf, file: ShadowsManifestFile) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || copy_verified_archive(&source, &dest, &file))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserStorageInfo {
+    location: String,
+    stored_bytes: u64,
+    obsolete_bytes: u64,
+}
+
+fn cache_tree_bytes(path: &Path) -> Result<u64, String> {
+    let mut bytes = 0_u64;
+    for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_dir() { bytes = bytes.saturating_add(cache_tree_bytes(&entry.path())?); }
+        else if kind.is_file() { bytes = bytes.saturating_add(entry.metadata().map_err(|e| e.to_string())?.len()); }
+    }
+    Ok(bytes)
+}
+
+async fn browser_storage_info(app: &tauri::AppHandle, clean: bool) -> Result<BrowserStorageInfo, String> {
+    let manifest = load_reforged_manifest().await?;
+    let keep: HashSet<String> = browser_archive_files(&manifest).iter().map(|f| f.sha256.to_ascii_lowercase()).collect();
+    if keep.is_empty() { return Err("No current archive manifest.".into()); }
+    let root = browser_cache_dir(app)?;
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let mut stored_bytes = 0_u64;
+    let mut obsolete_bytes = 0_u64;
+    for entry in fs::read_dir(&root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_real_sha256(&name) { continue; }
+        let size = cache_tree_bytes(&entry.path())?;
+        if !keep.contains(&name.to_ascii_lowercase()) {
+            if clean { fs::remove_dir_all(entry.path()).map_err(|e| e.to_string())?; continue; }
+            obsolete_bytes += size;
+        }
+        stored_bytes += size;
+    }
+    Ok(BrowserStorageInfo { location:root.to_string_lossy().into_owned(), stored_bytes, obsolete_bytes })
+}
+
+#[tauri::command]
+async fn reforged_browser_storage(app_handle: tauri::AppHandle) -> Result<BrowserStorageInfo, String> {
+    browser_storage_info(&app_handle, false).await
+}
+
+#[tauri::command]
+async fn reforged_browser_cleanup(app_handle: tauri::AppHandle) -> Result<BrowserStorageInfo, String> {
+    let _guard = BROWSER_DOWNLOAD.get_or_init(|| Mutex::new(())).try_lock()
+        .map_err(|_| "Finish or pause game downloads first.")?;
+    if app_handle.get_webview_window("reforged-browser").is_some() {
+        return Err("Close Reforged before clearing obsolete archives.".into());
+    }
+    // Require the live manifest, never clean based on an offline bundled fallback.
+    let response = reqwest::Client::builder().timeout(Duration::from_secs(HTTP_TIMEOUT_SECONDS))
+        .build().map_err(|e| e.to_string())?.get(REFORGED_MANIFEST_URL).send().await
+        .map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
+    let live = response.text().await.map_err(|e| e.to_string())?;
+    let manifest = load_reforged_manifest().await?;
+    if manifest.source_sha256.as_deref() != Some(manifest_text_sha256(&live).as_str()) {
+        return Err("Game manifest changed. Refresh the launcher before cleaning archives.".into());
+    }
+    browser_storage_info(&app_handle, true).await
+}
+
 
 fn browser_archive_files(manifest: &ReforgedManifest) -> Vec<ShadowsManifestFile> {
     reforged_manifest_files(manifest).iter().filter(|file| {
@@ -4123,8 +4320,7 @@ fn browser_archive_root(app: &tauri::AppHandle, hash: &str) -> Result<PathBuf, S
     if !is_real_sha256(hash) {
         return Err("Invalid archive version.".into());
     }
-    Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?
-        .join("reforged-browser").join("archives").join(hash.to_ascii_lowercase()))
+    Ok(browser_cache_dir(app)?.join(hash.to_ascii_lowercase()))
 }
 
 #[derive(Serialize)]
@@ -4160,20 +4356,23 @@ async fn reforged_browser_status(app_handle: tauri::AppHandle) -> Result<Browser
 }
 
 #[tauri::command]
-async fn reforged_browser_download(app_handle: tauri::AppHandle, verify: bool) -> Result<BrowserArchiveStatus, String> {
+async fn reforged_browser_download(app_handle: tauri::AppHandle, verify: bool, import_dir: Option<String>) -> Result<BrowserArchiveStatus, String> {
     let _guard = BROWSER_DOWNLOAD.get_or_init(|| Mutex::new(())).try_lock()
         .map_err(|_| "Reforged browser downloads are already running.".to_string())?;
+    BROWSER_PAUSE.store(false, std::sync::atomic::Ordering::Relaxed);
+    let source = import_dir.map(PathBuf::from).or(load_saved_reforged_install_dir(&app_handle)?);
     let manifest = load_reforged_manifest().await?;
     let files = browser_archive_files(&manifest);
     if files.is_empty() { return Err("The game manifest does not contain browser archives.".into()); }
     let total_bytes = files.iter().filter_map(|f| f.size_bytes).sum::<u64>();
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(DOWNLOAD_CONNECT_TIMEOUT_SECONDS))
-        .timeout(Duration::from_secs(REFORGED_DOWNLOAD_TIMEOUT_SECONDS))
+        .read_timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
         .build().map_err(|e| e.to_string())?;
     let mut ready_bytes = 0;
     for (index, file) in files.iter().enumerate() {
+        if browser_pause_requested() { return Err(BROWSER_PAUSED.into()); }
         let root = browser_archive_root(&app_handle, &file.sha256)?;
         let path = safe_join(&root, &file.path)?;
         let marker = root.join("verified.sha256");
@@ -4189,6 +4388,15 @@ async fn reforged_browser_download(app_handle: tauri::AppHandle, verify: bool) -
         }
         if !valid {
             let _ = fs::remove_file(&marker);
+            if let Some(source) = source.as_ref() {
+                emit_managed_progress(&app_handle, "reforged-browser-progress", "checking",
+                    format!("Checking existing {}", file.path), Some(file.path.clone()), index + 1, files.len(),
+                    ready_bytes, total_bytes);
+                valid = reuse_archive(source.clone(), root.clone(), file.clone()).await?;
+            }
+        }
+        if browser_pause_requested() { return Err(BROWSER_PAUSED.into()); }
+        if !valid {
             download_manifest_file(&client, &root, file, "Reforged", REFORGED_DOWNLOAD_PATH_PREFIX,
                 Some(DownloadProgress {
                     app_handle: &app_handle, event_name: "reforged-browser-progress",
@@ -4687,6 +4895,10 @@ pub fn run() {
             reforged_addon_import,
             reforged_addon_update_all,
             reforged_platform,
+            reforged_browser_pause,
+            reforged_browser_rate,
+            reforged_browser_storage,
+            reforged_browser_cleanup,
             reforged_browser_status,
             reforged_browser_download,
             reforged_browser_read,

@@ -48,6 +48,10 @@
     "allow-reforged-addon-install",
     "allow-reforged-addon-remove",
     "allow-reforged-addon-import",
-    "allow-reforged-addon-update-all"
+    "allow-reforged-addon-update-all",
+    "allow-reforged-browser-pause",
+    "allow-reforged-browser-rate",
+    "allow-reforged-browser-storage",
+    "allow-reforged-browser-cleanup"
   ]
 }

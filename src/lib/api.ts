@@ -636,8 +636,8 @@ export type ReforgedBrowserStatus = { totalFiles: number; readyFiles: number; to
 export async function getReforgedBrowserStatus(): Promise<ReforgedBrowserStatus> {
   return invoke<ReforgedBrowserStatus>('reforged_browser_status');
 }
-export async function downloadReforgedBrowser(verify = false): Promise<ReforgedBrowserStatus> {
-  return invoke<ReforgedBrowserStatus>('reforged_browser_download', { verify });
+export async function downloadReforgedBrowser(verify = false, importDir?: string): Promise<ReforgedBrowserStatus> {
+  return invoke<ReforgedBrowserStatus>('reforged_browser_download', { verify, importDir: importDir ?? null });
 }
 
 export async function getReforgedPlatform(): Promise<string> {

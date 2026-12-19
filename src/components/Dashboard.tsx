@@ -223,25 +223,70 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
   const browserMode = reforgedPlatform !== 'windows' || reforgedClientChoice === 'browser';
   const [browserStatus, setBrowserStatus] = useState<ReforgedBrowserStatus | null>(null);
   const [browserDownloading, setBrowserDownloading] = useState(false);
+  const [browserPaused, setBrowserPaused] = useState(false);
+  const [browserPausing, setBrowserPausing] = useState(false);
+  const [browserRate, setBrowserRate] = useState(() => Number(localStorage.getItem('aethro.reforged.browser.rate') || '0'));
+  const [browserImport, setBrowserImport] = useState(() => localStorage.getItem('aethro.reforged.browser.import') || '');
+  const [browserStorage, setBrowserStorage] = useState<{location:string;storedBytes:number;obsoleteBytes:number}|null>(null);
+  const [browserStorageBusy, setBrowserStorageBusy] = useState(false);
+  const browserResumeOptions = useRef({verify:false,playAfter:false});
+  async function refreshBrowserStorage(clean = false) {
+    setBrowserStorageBusy(true);
+    try {
+      setBrowserStorage(await invoke<{location:string;storedBytes:number;obsoleteBytes:number}>(clean?'reforged_browser_cleanup':'reforged_browser_storage'));
+    } catch (err) { setReforgedError(String(err)); }
+    finally { setBrowserStorageBusy(false); }
+  }
+  async function chooseBrowserImport() {
+    try {
+      const selected = await openDialog({title:'Choose an existing Reforged installation (contains Data)',directory:true,multiple:false});
+      if (typeof selected !== 'string') return;
+      setBrowserImport(selected);
+      localStorage.setItem('aethro.reforged.browser.import', selected);
+    } catch(err) { setReforgedError(String(err)); }
+  }
+  async function changeBrowserRate(rate:number) {
+    try {
+      await invoke('reforged_browser_rate',{kibPerSecond:rate});
+      setBrowserRate(rate);
+      localStorage.setItem('aethro.reforged.browser.rate',String(rate));
+    } catch(err) { setReforgedError(String(err)); }
+  }
+  async function pauseBrowserDownload() {
+    setBrowserPausing(true);
+    try { await invoke('reforged_browser_pause'); }
+    catch(err) { setBrowserPausing(false);setReforgedError(String(err)); }
+  }
   const [browserProgress, setBrowserProgress] = useState<ShadowsRepairProgress | null>(null);
   useEffect(() => {
     if (view !== 'reforged' || !browserMode) return;
     void getReforgedBrowserStatus().then(setBrowserStatus).catch(() => setBrowserStatus(null));
+    void refreshBrowserStorage();
     const unsubscribe = listen<ShadowsRepairProgress>('reforged-browser-progress', event => setBrowserProgress(event.payload));
     return () => { void unsubscribe.then(fn => fn()); };
   }, [view, browserMode]);
 
   async function prepareBrowserArchives(verify = false, playAfter = false) {
     if (browserDownloading) return;
+    browserResumeOptions.current = {verify,playAfter};
     setBrowserDownloading(true);
+    setBrowserPaused(false);
+    setBrowserPausing(false);
     setBrowserProgress(null);
     setReforgedError(null);
     try {
-      setBrowserStatus(await downloadReforgedBrowser(verify));
+      await invoke('reforged_browser_rate',{kibPerSecond:browserRate});
+      setBrowserStatus(await downloadReforgedBrowser(verify,browserImport || undefined));
       if (playAfter) await launchReforgedBrowser();
     } catch (err) {
-      setReforgedError(err instanceof Error ? err.message : String(err));
-    } finally { setBrowserDownloading(false); }
+      const message=err instanceof Error ? err.message : String(err);
+      if(message.includes('Browser download paused')) setBrowserPaused(true);
+      else setReforgedError(message);
+    } finally {
+      setBrowserDownloading(false);setBrowserPausing(false);
+      void getReforgedBrowserStatus().then(setBrowserStatus).catch(()=>{});
+      void refreshBrowserStorage();
+    }
   }
 
   useEffect(() => {
@@ -1615,10 +1660,13 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
             <button onClick={() => void prepareBrowserArchives(false, true)} disabled={launchingReforged || browserDownloading}>Download before playing</button>
           </div></section>}
         </div>}
-        downloads={browserMode ? <div className="hub-downloads-content"><article className="hub-download-item"><div><h3>Browser downloads</h3><p>{browserProgress?.message || (browserStatus ? `${browserStatus.readyFiles}/${browserStatus.totalFiles} archives stored · ${formatBytes(browserStatus.readyBytes)} / ${formatBytes(browserStatus.totalBytes)}` : 'Checking archive manifest…')}</p><progress max={browserProgress?.totalBytes || browserStatus?.totalBytes || 1} value={browserProgress?.downloadedBytes ?? browserStatus?.readyBytes ?? 0} /></div><div className="hub-download-actions"><button disabled={browserDownloading} onClick={() => void prepareBrowserArchives()}>Download all archives</button><button className="secondary" disabled={browserDownloading} onClick={() => void prepareBrowserArchives(true)}>Verify &amp; repair</button></div></article></div> : <div className="hub-downloads-content"><article className="hub-download-item"><div><span className="hub-kicker">REFORGED CLIENT</span><h3>{hasReforgedUpdate ? 'Update available' : reforgedInstallState === 'checking' ? 'Checking manifest' : hasReforgedClient ? updatesReady ? 'Up to date' : 'Installed' : 'Not installed'}</h3><p>{reforgedProgress?.message || progressDetail}</p></div><div className="hub-download-progress"><div className="blade-progress-track"><span style={{ width: `${progressPercent}%` }} /></div><div className="blade-progress-label"><span>{reforgedProgress?.currentFile || (reforgedCheck ? `${reforgedCheck.okFiles}/${reforgedCheck.totalFiles} files verified` : statusMessage)}</span><strong>{progressPercent}%</strong></div></div><div className="hub-download-actions"><button className="secondary" onClick={() => void verifyReforgedFiles()} disabled={!hasReforgedDestination || checkingReforgedFiles || repairingReforgedFiles}>{checkingReforgedFiles ? 'Checking…' : 'Check all files'}</button><button onClick={() => void repairReforgedFiles()} disabled={!hasReforgedDestination || checkingReforgedFiles || repairingReforgedFiles}>{repairingReforgedFiles ? 'Updating…' : hasReforgedClient ? 'Install update / repair' : 'Install Reforged'}</button></div></article></div>}
+        downloads={browserMode ? <div className="hub-downloads-content"><article className="hub-download-item"><div><h3>Browser downloads</h3><p>{browserPausing?'Pausing…':browserPaused?'Paused. Partial files are kept.':browserProgress?.message || (browserStatus ? `${browserStatus.readyFiles}/${browserStatus.totalFiles} archives stored · ${formatBytes(browserStatus.readyBytes)} / ${formatBytes(browserStatus.totalBytes)}` : 'Checking archive manifest…')}</p><progress max={browserProgress?.totalBytes || browserStatus?.totalBytes || 1} value={browserProgress?.downloadedBytes ?? browserStatus?.readyBytes ?? 0} /></div><div className="hub-download-actions"><button disabled={browserDownloading} onClick={() => void prepareBrowserArchives(browserPaused && browserResumeOptions.current.verify,browserPaused && browserResumeOptions.current.playAfter)}>{browserPaused?'Resume download':'Download all archives'}</button>{browserDownloading&&<button className="secondary" disabled={browserPausing} onClick={()=>void pauseBrowserDownload()}>{browserPausing?'Pausing…':'Pause'}</button>}<button className="secondary" disabled={browserDownloading} onClick={() => void prepareBrowserArchives(true)}>Verify &amp; repair</button></div></article></div> : <div className="hub-downloads-content"><article className="hub-download-item"><div><span className="hub-kicker">REFORGED CLIENT</span><h3>{hasReforgedUpdate ? 'Update available' : reforgedInstallState === 'checking' ? 'Checking manifest' : hasReforgedClient ? updatesReady ? 'Up to date' : 'Installed' : 'Not installed'}</h3><p>{reforgedProgress?.message || progressDetail}</p></div><div className="hub-download-progress"><div className="blade-progress-track"><span style={{ width: `${progressPercent}%` }} /></div><div className="blade-progress-label"><span>{reforgedProgress?.currentFile || (reforgedCheck ? `${reforgedCheck.okFiles}/${reforgedCheck.totalFiles} files verified` : statusMessage)}</span><strong>{progressPercent}%</strong></div></div><div className="hub-download-actions"><button className="secondary" onClick={() => void verifyReforgedFiles()} disabled={!hasReforgedDestination || checkingReforgedFiles || repairingReforgedFiles}>{checkingReforgedFiles ? 'Checking…' : 'Check all files'}</button><button onClick={() => void repairReforgedFiles()} disabled={!hasReforgedDestination || checkingReforgedFiles || repairingReforgedFiles}>{repairingReforgedFiles ? 'Updating…' : hasReforgedClient ? 'Install update / repair' : 'Install Reforged'}</button></div></article></div>}
         summary={<div className="hub-roster">{reforgedProfileLoading ? <p>Loading characters…</p> : reforgedProfile?.characters.length ? reforgedProfile.characters.slice(0, 5).map(character => <div className="hub-character" key={character.id}><span className="hub-character-initial">{character.name.slice(0, 1)}</span><div><strong>{character.name}</strong><small>Level {character.level} · {character.online ? 'Online' : 'Offline'}</small></div></div>) : <p>Your characters will appear here when your account is connected and your roster is available.</p>}</div>}
       >
-        {browserMode ? <section className="reforged-layout"><div className="panel">{clientSelector}<p>Downloaded archives are stored in PAL's persistent local data folder and reused on later launches. The game can stream assets while a download is running.</p></div></section> : <section className="reforged-layout">
+        {browserMode ? <section className="reforged-layout"><div className="panel">{clientSelector}<p>Downloaded archives are stored in PAL's persistent local data folder and reused on later launches. The game can stream assets while a download is running.</p>
+          <h3>Reuse existing game files</h3><p>{browserImport||'PAL automatically checks your saved Windows installation if available.'}</p><div className="patch-actions"><button disabled={browserDownloading} onClick={()=>void chooseBrowserImport()}>Choose existing installation</button>{browserImport&&<button className="secondary" disabled={browserDownloading} onClick={()=>{setBrowserImport('');localStorage.removeItem('aethro.reforged.browser.import');}}>Use default</button>}</div>
+          <h3>Download speed limit</h3><label>Maximum archive download speed <select value={browserRate} onChange={e=>void changeBrowserRate(Number(e.target.value))}>{[[0,'Unlimited'],[512,'512 KiB/s'],[1024,'1 MiB/s'],[2048,'2 MiB/s'],[5120,'5 MiB/s'],[10240,'10 MiB/s'],[20480,'20 MiB/s']].map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
+          <h3>Archive storage</h3><p>{browserStorage?.location||'Loading location…'}</p>{browserStorage&&<p>{formatBytes(browserStorage.storedBytes)} stored · {formatBytes(browserStorage.obsoleteBytes)} obsolete</p>}<div className="patch-actions"><button className="secondary" disabled={browserStorageBusy} onClick={()=>void refreshBrowserStorage()}>Refresh usage</button><button disabled={browserDownloading||browserStorageBusy||!browserStorage?.obsoleteBytes} onClick={()=>{if(window.confirm('Remove obsolete browser archive versions? Current archives, addons and settings will be kept.')) void refreshBrowserStorage(true);}}>Clean obsolete archives</button></div></div></section> : <section className="reforged-layout">
           <div className="panel">
             <div className="panel-heading">
               <h2>Client</h2>
