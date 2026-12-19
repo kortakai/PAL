@@ -4230,6 +4230,241 @@ async fn reforged_browser_read(app_handle: tauri::AppHandle, path: String, versi
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+
+const ADDON_CATALOG_URL: &str = "https://playaethro.online/api/reforged/addons";
+const ADDON_RECEIPT: &str = ".pal-addon.json";
+static ADDON_OPERATION: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AddonFile {
+    path: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AddonRelease {
+    id: u64,
+    folder: String,
+    name: String,
+    author: String,
+    description: String,
+    version: String,
+    category: String,
+    windows: bool,
+    browser: bool,
+    files: Vec<AddonFile>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AddonCatalog {
+    schema_version: u32,
+    required_folders: Vec<String>,
+    addons: Vec<AddonRelease>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledAddon {
+    folder: String,
+    name: String,
+    version: Option<String>,
+    release_id: Option<u64>,
+    managed: bool,
+    required: bool,
+}
+
+fn addon_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())
+}
+
+async fn fetch_addon_catalog(client: &reqwest::Client) -> Result<AddonCatalog, String> {
+    let response = client.get(ADDON_CATALOG_URL).send().await.map_err(|e| e.to_string())?
+        .error_for_status().map_err(|e| e.to_string())?;
+    let catalog = response.json::<AddonCatalog>().await.map_err(|e| e.to_string())?;
+    if catalog.schema_version != 1 { return Err("Unsupported addon catalog.".into()); }
+    Ok(catalog)
+}
+
+fn addon_component_valid(name: &str) -> bool {
+    let device = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !name.is_empty() && name != "." && name != ".." && !name.starts_with([' ', '.'])
+        && !name.ends_with([' ', '.']) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_- .()".contains(&b))
+        && !matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9")
+}
+
+fn addon_folder_valid(name: &str) -> bool {
+    name.len() <= 80 && addon_component_valid(name)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+fn validate_addon_release(release: &AddonRelease) -> Result<(), String> {
+    if !addon_folder_valid(&release.folder) || release.files.is_empty() || release.files.len() > 2000 {
+        return Err("Invalid addon package.".into());
+    }
+    let mut seen = HashSet::new();
+    let mut total = 0_u64;
+    let mut toc = false;
+    for file in &release.files {
+        let parts: Vec<&str> = file.path.split('/').collect();
+        let ext = file.path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+        if file.path.len() > 240 || parts.len() < 2 || parts[0] != release.folder
+            || parts.iter().any(|p| !addon_component_valid(p))
+            || !matches!(ext.as_str(), "toc"|"lua"|"xml"|"txt"|"md"|"blp"|"tga"|"png"|"jpg"|"jpeg"|"ogg"|"mp3"|"wav"|"ttf"|"otf")
+            || file.size_bytes > 8 * 1024 * 1024 || !is_real_sha256(&file.sha256)
+            || !seen.insert(file.path.to_ascii_lowercase()) {
+            return Err("Unsafe addon file manifest.".into());
+        }
+        total = total.checked_add(file.size_bytes).ok_or("Addon size overflow.")?;
+        toc |= file.path == format!("{0}/{0}.toc", release.folder);
+    }
+    if !toc || total > 64 * 1024 * 1024 { return Err("Invalid addon package size or missing TOC.".into()); }
+    Ok(())
+}
+
+fn addon_root(app: &tauri::AppHandle, browser: bool) -> Result<PathBuf, String> {
+    let base = if browser {
+        app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("reforged-browser")
+    } else {
+        if !cfg!(target_os = "windows") { return Err("Windows client is not supported on this platform.".into()); }
+        required_reforged_install_dir(app)?
+    };
+    let root = base.join("Interface").join("AddOns");
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let canonical = root.canonicalize().map_err(|e| e.to_string())?;
+    let base = base.canonicalize().map_err(|e| e.to_string())?;
+    if !canonical.starts_with(&base) { return Err("Addon folder points outside the game installation.".into()); }
+    Ok(canonical)
+}
+
+fn protected_addon_folders(manifest: &ReforgedManifest) -> HashSet<String> {
+    let mut protected: HashSet<String> = REQUIRED_REFORGED_ADDONS.iter()
+        .map(|name| name.to_ascii_lowercase()).collect();
+    protected.insert("playerhousing".into());
+    for file in reforged_manifest_files(manifest) {
+        let parts: Vec<&str> = file.path.split('/').collect();
+        if parts.len() >= 4 && parts[0].eq_ignore_ascii_case("Interface") && parts[1].eq_ignore_ascii_case("AddOns") {
+            protected.insert(parts[2].to_ascii_lowercase());
+        }
+    }
+    protected
+}
+
+fn addon_receipt(path: &Path) -> Option<InstalledAddon> {
+    let bytes = fs::read(path.join(ADDON_RECEIPT)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[tauri::command]
+async fn reforged_addon_catalog() -> Result<AddonCatalog, String> {
+    fetch_addon_catalog(&addon_http_client()?).await
+}
+
+#[tauri::command]
+async fn reforged_addon_list(app_handle: tauri::AppHandle, browser: bool) -> Result<Vec<InstalledAddon>, String> {
+    let manifest = load_reforged_manifest().await?;
+    let protected = protected_addon_folders(&manifest);
+    let root = addon_root(&app_handle, browser)?;
+    let mut result = Vec::new();
+    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !addon_folder_valid(&name) { continue; }
+        let required = protected.contains(&name.to_ascii_lowercase()) || name.to_ascii_lowercase().starts_with("blizzard_");
+        if let Some(mut receipt) = addon_receipt(&entry.path()) {
+            receipt.required = required; result.push(receipt);
+        } else if entry.path().join(format!("{name}.toc")).is_file() {
+            result.push(InstalledAddon { folder:name.clone(), name, version:None, release_id:None, managed:false, required });
+        }
+    }
+    result.sort_by(|a,b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    Ok(result)
+}
+
+#[tauri::command]
+async fn reforged_addon_install(app_handle: tauri::AppHandle, browser: bool, release_id: u64) -> Result<(), String> {
+    let _guard = ADDON_OPERATION.get_or_init(|| Mutex::new(())).try_lock().map_err(|_| "Another addon operation is running.")?;
+    let client = addon_http_client()?;
+    let catalog = fetch_addon_catalog(&client).await?;
+    let release = catalog.addons.into_iter().find(|r| r.id == release_id).ok_or("Addon release not available.")?;
+    validate_addon_release(&release)?;
+    if (browser && !release.browser) || (!browser && !release.windows) { return Err("Addon is not approved for this client.".into()); }
+    let manifest = load_reforged_manifest().await?;
+    let protected = protected_addon_folders(&manifest);
+    if protected.contains(&release.folder.to_ascii_lowercase()) || release.folder.to_ascii_lowercase().starts_with("blizzard_") {
+        return Err("This addon is maintained by the game updater.".into());
+    }
+    let root = addon_root(&app_handle, browser)?;
+    let target = root.join(&release.folder);
+    for entry in fs::read_dir(&root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_name().to_string_lossy().eq_ignore_ascii_case(&release.folder)
+            && entry.file_name().to_string_lossy() != release.folder {
+            return Err("An addon with a conflicting folder name already exists.".into());
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if !meta.is_dir() || meta.file_type().is_symlink() || !addon_receipt(&target).is_some_and(|r| r.managed && r.folder == release.folder) {
+            return Err("An unmanaged addon already uses this folder. Back it up before replacing it.".into());
+        }
+    }
+    let stage = root.join(format!(".pal-stage-{}", generate_uuid_v4()));
+    fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    let result: Result<(), String> = async {
+        for (index, file) in release.files.iter().enumerate() {
+            let url = format!("{ADDON_CATALOG_URL}/{release_id}/files/{index}");
+            let mut response = client.get(url).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+                if bytes.len() as u64 + chunk.len() as u64 > file.size_bytes { return Err("Addon file exceeded manifest size.".into()); }
+                bytes.extend_from_slice(&chunk);
+            }
+            if bytes.len() as u64 != file.size_bytes || !sha256_bytes(&bytes).eq_ignore_ascii_case(&file.sha256) {
+                return Err("Addon file failed integrity verification.".into());
+            }
+            let relative = file.path.split_once('/').ok_or("Invalid addon path.")?.1;
+            let dest = safe_join(&stage, relative)?;
+            fs::create_dir_all(dest.parent().ok_or("Invalid addon path.")?).map_err(|e| e.to_string())?;
+            fs::write(dest, bytes).map_err(|e| e.to_string())?;
+        }
+        let receipt = InstalledAddon { folder:release.folder.clone(), name:release.name.clone(), version:Some(release.version.clone()),
+            release_id:Some(release.id), managed:true, required:false };
+        fs::write(stage.join(ADDON_RECEIPT), serde_json::to_vec(&receipt).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let backup = root.join(format!(".pal-backup-{}", generate_uuid_v4()));
+        let had_target = target.exists();
+        if had_target { fs::rename(&target, &backup).map_err(|e| e.to_string())?; }
+        if let Err(error) = fs::rename(&stage, &target) {
+            if had_target { let _ = fs::rename(&backup, &target); }
+            return Err(error.to_string());
+        }
+        if had_target { let _ = fs::remove_dir_all(backup); }
+        Ok(())
+    }.await;
+    if result.is_err() { let _ = fs::remove_dir_all(&stage); }
+    result
+}
+
+#[tauri::command]
+async fn reforged_addon_remove(app_handle: tauri::AppHandle, browser: bool, folder: String) -> Result<(), String> {
+    let _guard = ADDON_OPERATION.get_or_init(|| Mutex::new(())).try_lock().map_err(|_| "Another addon operation is running.")?;
+    if !addon_folder_valid(&folder) { return Err("Invalid addon folder.".into()); }
+    let manifest = load_reforged_manifest().await?;
+    if protected_addon_folders(&manifest).contains(&folder.to_ascii_lowercase()) || folder.to_ascii_lowercase().starts_with("blizzard_") {
+        return Err("Required game addons cannot be removed.".into());
+    }
+    let target = addon_root(&app_handle, browser)?.join(&folder);
+    let meta = fs::symlink_metadata(&target).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || !addon_receipt(&target).is_some_and(|r| r.managed && r.folder == folder) {
+        return Err("Only addons installed by PAL can be removed here.".into());
+    }
+    fs::remove_dir_all(target).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn reforged_platform() -> &'static str {
     std::env::consts::OS
@@ -4252,6 +4487,10 @@ pub fn run() {
             hash_file,
             check_shadows_install,
             repair_shadows_install,
+            reforged_addon_catalog,
+            reforged_addon_list,
+            reforged_addon_install,
+            reforged_addon_remove,
             reforged_platform,
             reforged_browser_status,
             reforged_browser_download,

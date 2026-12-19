@@ -42,6 +42,10 @@
     "allow-check-game-server-status",
     "allow-open-minecraft-launcher",
     "allow-open-reforged-client",
-    "allow-launch-placeholder"
+    "allow-launch-placeholder",
+    "allow-reforged-addon-catalog",
+    "allow-reforged-addon-list",
+    "allow-reforged-addon-install",
+    "allow-reforged-addon-remove"
   ]
 }

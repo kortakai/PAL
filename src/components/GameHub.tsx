@@ -14,7 +14,7 @@ import X from 'lucide-react/dist/esm/icons/x.js';
 import type { LauncherGame, LauncherNewsItem } from '../lib/types';
 import './game-hub.css';
 
-export type HubTab = 'games' | 'library' | 'downloads' | 'settings' | 'news';
+export type HubTab = 'games' | 'library' | 'downloads' | 'settings' | 'news' | 'addons';
 type Props = {
   game: LauncherGame;
   player: string;
@@ -35,6 +35,7 @@ type Props = {
   summary?: ReactNode;
   overview?: ReactNode | ((navigate: (tab: HubTab) => void) => ReactNode);
   library?: ReactNode;
+  addons?: ReactNode;
   downloads?: ReactNode;
   children: ReactNode;
   showDetails: boolean;
@@ -47,14 +48,17 @@ const themes: Record<string, { image: string; title: string; tagline: string }> 
   'aethro-online': { image: '/images/game-kalismor-home.png', title: 'Kalismor', tagline: 'Choose your path.' },
   dominion: { image: '/images/game-dominion-home.png', title: 'Dominion', tagline: 'Rule what you build.' }
 };
-const tabs = [
+const baseTabs = [
   { id: 'games', label: 'Games', Icon: Gamepad2 },
   { id: 'library', label: 'Library', Icon: Library },
   { id: 'downloads', label: 'Downloads', Icon: Download },
   { id: 'settings', label: 'Settings', Icon: Settings }
 ] as const;
 
-export function GameHub({ game, player, avatarUrl, news, initialTab, reforgedMacMode = false, staffAccess = false, staffPanel, onOpenStaff, onHome, openExternal, primary, status, notice, dialog, music, summary, overview, library, downloads, children, showDetails, onDetails }: Props) {
+export function GameHub({ game, player, avatarUrl, news, initialTab, reforgedMacMode = false, staffAccess = false, staffPanel, onOpenStaff, onHome, openExternal, primary, status, notice, dialog, music, summary, overview, library, addons, downloads, children, showDetails, onDetails }: Props) {
+  const tabs: ReadonlyArray<{id: HubTab; label: string; Icon: typeof Library}> = addons
+    ? [...baseTabs.slice(0, 2), {id:'addons', label:'Addons', Icon:Library}, ...baseTabs.slice(2)]
+    : baseTabs;
   const [tab, setTab] = useState<HubTab>(initialTab ?? 'games');
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [staffOpen, setStaffOpen] = useState(true);
@@ -117,6 +121,7 @@ export function GameHub({ game, player, avatarUrl, news, initialTab, reforgedMac
               {gameOverview ?? <div className="hub-overview"><div className="hub-panel"><div className="hub-panel-heading"><h2>Latest news</h2><button onClick={() => setTab('news')}>View updates →</button></div>{newsList(3)}</div><div className="hub-panel"><div className="hub-panel-heading"><h2>Your adventure</h2><button onClick={() => setTab('settings')}>Manage →</button></div>{summary ?? <p>Select Settings to prepare your game.</p>}</div></div>}
             </section>
             <section role="tabpanel" id="hub-panel-library" aria-labelledby="hub-tab-library" hidden={tab !== 'library'} className="hub-panel hub-library"><div className="hub-panel-heading"><h2>Game Library</h2></div>{library ?? <p>Your games will appear here.</p>}</section>
+            {addons && <section role="tabpanel" id="hub-panel-addons" aria-labelledby="hub-tab-addons" hidden={tab !== 'addons'} className="hub-panel">{tab === 'addons' && addons}</section>}
             <section role="tabpanel" id="hub-panel-downloads" aria-labelledby="hub-tab-downloads" hidden={tab !== 'downloads'} className="hub-panel hub-downloads"><div className="hub-panel-heading"><h2>Downloads</h2></div>{downloads ?? <p>No game downloads are required right now.</p>}</section>
             <section role="tabpanel" id="hub-panel-settings" aria-labelledby="hub-tab-settings" hidden={tab !== 'settings'} className="hub-settings"><div className="hub-panel-heading"><h2>{game.id === 'reforged' ? 'Client settings' : 'Game settings'}</h2><button className="hub-details-toggle" aria-pressed={showDetails} onClick={onDetails}>{showDetails ? 'Hide file details' : 'Show file details'}</button></div>{children}</section>
             <section role="tabpanel" id="hub-panel-news" aria-label={`${game.title} updates`} hidden={tab !== 'news'} className="hub-panel hub-news"><h2>{game.title} updates</h2>{newsList(30)}</section>

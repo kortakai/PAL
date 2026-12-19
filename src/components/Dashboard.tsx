@@ -1,4 +1,5 @@
 import { GameHub, type HubTab } from './GameHub';
+import { ReforgedAddons } from './ReforgedAddons';
 import HomeIcon from 'lucide-react/dist/esm/icons/home.js';
 import Gamepad2 from 'lucide-react/dist/esm/icons/gamepad-2.js';
 import LibraryIcon from 'lucide-react/dist/esm/icons/library.js';
@@ -1570,7 +1571,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
 
     return (
       <GameHub key="reforged" game={activeGame!} player={home.user.displayName} avatarUrl={home.user.avatarUrl} news={news.filter(item => item.feedId === 'aethro-reforged')} initialTab={homeHubTab} staffAccess={gameStaffAccess('aethro-reforged')} staffPanel={reforgedStaffPanel} onOpenStaff={() => document.getElementById('staff-player-query')?.focus()}
-        onHome={returnToLauncherHome} library={renderGameLibrary()} openExternal={openExternal} showDetails={showDetails} onDetails={() => setShowDetails(value => !value)}
+        onHome={returnToLauncherHome} addons={<ReforgedAddons browser={browserMode} openExternal={openExternal} />} library={renderGameLibrary()} openExternal={openExternal} showDetails={showDetails} onDetails={() => setShowDetails(value => !value)}
         primary={{ label: browserMode ? launchingReforged ? 'Opening…' : 'Play in Browser' : !hasReforgedDestination ? 'Choose install folder' : hasReforgedUpdate ? reforgedPrimaryLabel : !hasReforgedClient ? 'Install Reforged' : reforgedPrimaryLabel,
           disabled: launchingReforged || reforgedPlatform === null || (!browserMode && (repairingReforgedFiles || checkingReforgedFiles || checkingReforgedManifest || choosingReforgedFolder)),
           action: () => {
