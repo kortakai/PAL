@@ -199,6 +199,7 @@ struct ReforgedManifest {
     display_name: Option<String>,
     launch: Option<ReforgedManifestLaunch>,
     files: Option<Vec<ShadowsManifestFile>>,
+    browser_archives: Option<Vec<ShadowsManifestFile>>,
     #[serde(skip)]
     source_sha256: Option<String>,
 }
@@ -3270,9 +3271,15 @@ async fn repair_reforged_install(
         );
         let reused = if manifest_file.path.starts_with("Data/") && manifest_file.path.to_ascii_lowercase().ends_with(".mpq") {
             if let Ok(root) = browser_archive_root(&app_handle, &manifest_file.sha256) {
-                if browser_archive_ready(&root, manifest_file).unwrap_or(false) {
-                    reuse_archive(root, install_dir.clone(), (**manifest_file).clone()).await?
-                } else { false }
+                let mut reused = false;
+                for candidate in browser_archive_files(&manifest).into_iter().filter(|f| f.sha256.eq_ignore_ascii_case(&manifest_file.sha256) && f.size_bytes == manifest_file.size_bytes) {
+                    if browser_archive_ready(&root, &candidate).unwrap_or(false) &&
+                        reuse_archive(root.clone(), candidate.path, install_dir.clone(), (**manifest_file).clone()).await? {
+                        reused = true;
+                        break;
+                    }
+                }
+                reused
             } else { false }
         } else { false };
         if reused {
@@ -4228,8 +4235,12 @@ async fn reforged_browser_set_storage(app_handle: tauri::AppHandle, directory: S
 // Reuse bytes without hard-linking mutable Windows files to the immutable cache.
 // The staging copy is verified independently before replacing a destination.
 fn copy_verified_archive(source_root: &Path, dest_root: &Path, file: &ShadowsManifestFile) -> Result<bool, String> {
+    copy_verified_archive_from(source_root, &file.path, dest_root, file)
+}
+
+fn copy_verified_archive_from(source_root: &Path, source_path: &str, dest_root: &Path, file: &ShadowsManifestFile) -> Result<bool, String> {
     if !is_real_sha256(&file.sha256) { return Ok(false); }
-    let source = safe_join(source_root, &file.path)?;
+    let source = safe_join(source_root, source_path)?;
     let dest = safe_join(dest_root, &file.path)?;
     let source_base = match source_root.canonicalize() { Ok(p) => p, Err(_) => return Ok(false) };
     let source = match source.canonicalize() { Ok(p) if p.starts_with(&source_base) => p, _ => return Ok(false) };
@@ -4278,8 +4289,8 @@ fn copy_verified_archive(source_root: &Path, dest_root: &Path, file: &ShadowsMan
     result
 }
 
-async fn reuse_archive(source: PathBuf, dest: PathBuf, file: ShadowsManifestFile) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || copy_verified_archive(&source, &dest, &file))
+async fn reuse_archive(source: PathBuf, source_path: String, dest: PathBuf, file: ShadowsManifestFile) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || copy_verified_archive_from(&source, &source_path, &dest, &file))
         .await.map_err(|e| e.to_string())?
 }
 
@@ -4351,7 +4362,7 @@ async fn reforged_browser_cleanup(app_handle: tauri::AppHandle) -> Result<Browse
 
 
 fn browser_archive_files(manifest: &ReforgedManifest) -> Vec<ShadowsManifestFile> {
-    reforged_manifest_files(manifest).iter().filter(|file| {
+    manifest.browser_archives.as_deref().unwrap_or_else(|| reforged_manifest_files(manifest)).iter().filter(|file| {
         file.path.starts_with("Data/") && file.path.to_ascii_lowercase().ends_with(".mpq")
     }).cloned().collect()
 }
@@ -4432,7 +4443,21 @@ async fn reforged_browser_download(app_handle: tauri::AppHandle, verify: bool, i
                 emit_managed_progress(&app_handle, "reforged-browser-progress", "checking",
                     format!("Checking existing {}", file.path), Some(file.path.clone()), index + 1, files.len(),
                     ready_bytes, total_bytes);
-                valid = reuse_archive(source.clone(), root.clone(), file.clone()).await?;
+                for candidate in reforged_manifest_files(&manifest).iter().filter(|f| f.path.starts_with("Data/") && f.path.to_ascii_lowercase().ends_with(".mpq") && f.sha256.eq_ignore_ascii_case(&file.sha256) && f.size_bytes == file.size_bytes) {
+                    if reuse_archive(source.clone(), candidate.path.clone(), root.clone(), file.clone()).await? {
+                        valid = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !valid {
+            for candidate in files.iter().filter(|f| f.path != file.path && f.sha256.eq_ignore_ascii_case(&file.sha256) && f.size_bytes == file.size_bytes) {
+                if browser_archive_ready(&root, candidate)? &&
+                    reuse_archive(root.clone(), candidate.path.clone(), root.clone(), file.clone()).await? {
+                    valid = true;
+                    break;
+                }
             }
         }
         if browser_pause_requested() { return Err(BROWSER_PAUSED.into()); }
@@ -5111,6 +5136,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn browser_manifest_can_define_distinct_versions_and_aliases() {
+        let raw = r#"{"files":[{"path":"Data/Patch-Z.MPQ","sha256":"native","sizeBytes":1}],"browserArchives":[{"path":"Data/Patch-Z.MPQ","sha256":"browser","sizeBytes":2},{"path":"Data/Patch-Y.MPQ","sha256":"housing","sizeBytes":3}]}"#;
+        let manifest: ReforgedManifest = serde_json::from_str(raw).unwrap();
+        assert_eq!(reforged_manifest_files(&manifest)[0].sha256, "native");
+        let browser = browser_archive_files(&manifest);
+        assert_eq!(browser.len(), 2);
+        assert_eq!(browser[0].sha256, "browser");
+        assert_eq!(browser[1].path, "Data/Patch-Y.MPQ");
+    }
+
+    #[test]
     fn browser_archive_import_checks_content_and_preserves_existing_files() {
         let base = env::temp_dir().join(format!("pal-archive-test-{}", generate_uuid_v4()));
         let source = base.join("source");
@@ -5124,6 +5160,10 @@ mod tests {
         fs::write(source.join(path), expected).unwrap();
         assert!(copy_verified_archive(&source, &dest, &file).unwrap());
         assert_eq!(fs::read(dest.join(path)).unwrap(), expected);
+        let mut alias = file.clone();
+        alias.path = "Data/alias.MPQ".into();
+        assert!(copy_verified_archive_from(&source, path, &dest, &alias).unwrap());
+        assert_eq!(fs::read(dest.join(&alias.path)).unwrap(), expected);
         fs::write(source.join(path), b"modified archive").unwrap();
         assert!(!copy_verified_archive(&source, &dest, &file).unwrap());
         assert_eq!(fs::read(dest.join(path)).unwrap(), expected);
@@ -5203,6 +5243,7 @@ mod tests {
                 size_bytes: Some(1),
                 required: true,
             }]),
+            browser_archives: None,
             source_sha256: Some("a".repeat(64)),
         };
 
@@ -5255,6 +5296,7 @@ mod tests {
                 size_bytes: Some(executable.len() as u64),
                 required: true,
             }]),
+            browser_archives: None,
             source_sha256: Some("a".repeat(64)),
         };
         let verification = verify_reforged_launch_ready(&temp_dir, &manifest)
