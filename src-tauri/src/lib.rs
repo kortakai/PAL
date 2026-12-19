@@ -3136,6 +3136,7 @@ async fn check_reforged_manifest_update(
 async fn repair_reforged_install(
     app_handle: tauri::AppHandle,
 ) -> Result<ModpackCheckResult, String> {
+    if !cfg!(target_os = "windows") { return Err("Use the Reforged browser client on this platform.".into()); }
     let _archive_guard = BROWSER_DOWNLOAD.get_or_init(|| Mutex::new(())).try_lock()
         .map_err(|_| "Pause browser downloads before repairing the Windows client.")?;
     append_install_repair_log(&app_handle, "Reforged", "start", "Install / repair requested");
@@ -3268,9 +3269,10 @@ async fn repair_reforged_install(
             total_download_bytes,
         );
         let reused = if manifest_file.path.starts_with("Data/") && manifest_file.path.to_ascii_lowercase().ends_with(".mpq") {
-            let root = browser_archive_root(&app_handle, &manifest_file.sha256)?;
-            if browser_archive_ready(&root, manifest_file)? {
-                reuse_archive(root, install_dir.clone(), (**manifest_file).clone()).await?
+            if let Ok(root) = browser_archive_root(&app_handle, &manifest_file.sha256) {
+                if browser_archive_ready(&root, manifest_file).unwrap_or(false) {
+                    reuse_archive(root, install_dir.clone(), (**manifest_file).clone()).await?
+                } else { false }
             } else { false }
         } else { false };
         if reused {
@@ -3371,6 +3373,7 @@ async fn prepare_reforged_launch(
     app_handle: tauri::AppHandle,
     ready_manifest_sha256: Option<String>,
 ) -> Result<ReforgedLaunchPreparation, String> {
+    if !cfg!(target_os = "windows") { return Err("Use the Reforged browser client on this platform.".into()); }
     let install_dir = required_reforged_install_dir(&app_handle)?;
     let manifest = load_reforged_manifest().await?;
 
@@ -3599,52 +3602,10 @@ async fn open_reforged_client(
         return Ok("Aethro: Reforged opened.".to_string());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "windows"))]
     {
-        let _ = (executable_path, launch_args);
-        let config = load_reforged_install_config(&app_handle)?
-            .ok_or_else(|| "Set up the Reforged profile shortcut in WoWSilicon first.".to_string())?;
-        let shortcut_path = PathBuf::from(config.macos_launch_shortcut.ok_or_else(|| "Set up the Reforged profile shortcut in WoWSilicon first.".to_string())?);
-        if !shortcut_path.is_file() || shortcut_path.extension().and_then(|value| value.to_str()) != Some("shortcut") {
-            return Err("The saved WoWSilicon profile shortcut is missing. Select it again in Reforged setup.".to_string());
-        }
-        let shortcut_name = config.macos_launch_shortcut_name
-            .or_else(|| shortcut_path.file_stem().map(|name| name.to_string_lossy().to_string()))
-            .ok_or_else(|| "The saved WoWSilicon shortcut has no name. Select it again in Reforged setup.".to_string())?;
-        let shortcut_url = format!("shortcuts://run-shortcut?name={}", urlencoding::encode(&shortcut_name));
-        let pending = handoff.as_deref()
-            .map(|value| write_reforged_mac_sso(&install_dir, value)).transpose()?;
-        let status = Command::new("/usr/bin/open")
-            .arg(shortcut_url)
-            .status();
-        if !status.as_ref().is_ok_and(|status| status.success()) {
-            if let Some(path) = pending {
-                let _ = fs::remove_file(path);
-            }
-        }
-        let status = status.map_err(|error| format!("Unable to launch the Reforged WoWSilicon profile: {error}"))?;
-        if status.success() {
-            return Ok("Aethro: Reforged opened through WoWSilicon.".to_string());
-        }
-        return Err("macOS could not open the Reforged WoWSilicon profile shortcut.".to_string());
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        launch_reforged_with_wine(
-            &app_handle,
-            &install_dir,
-            &executable_path,
-            &launch_args,
-            handoff.as_deref(),
-        )?;
-        return Ok("Aethro: Reforged opened through Wine.".to_string());
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (executable_path, launch_args);
-        Err("Aethro: Reforged launching is not available on this operating system.".to_string())
+        let _ = (executable_path, launch_args, handoff);
+        Err("Use the Reforged browser client on this platform.".into())
     }
 }
 
@@ -5128,10 +5089,6 @@ pub fn run() {
             prepare_reforged_launch,
             detect_local_minecraft_profile,
             detect_local_reforged_account,
-            get_reforged_mac_runtime,
-            set_reforged_macos_shortcut,
-            open_wowsilicon_app,
-            get_recent_wowsilicon_shortcut_directory,
             set_reforged_install_dir,
             fetch_text,
             api_request_json,

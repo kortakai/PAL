@@ -19,7 +19,6 @@ import type {
   ModpackCheckResult,
   NewsFeedId,
   ReforgedManifestUpdate,
-  ReforgedMacRuntime,
   ReforgedLaunchPreparation,
   ReforgedCharacter,
   ReforgedProfile,
@@ -407,22 +406,6 @@ export async function setReforgedInstallDir(installDir: string): Promise<LocalRe
   return invoke<LocalReforgedAccount>('set_reforged_install_dir', {
     installDir
   });
-}
-
-export async function getReforgedMacRuntime(): Promise<ReforgedMacRuntime> {
-  return invoke<ReforgedMacRuntime>('get_reforged_mac_runtime');
-}
-
-export async function setReforgedMacShortcut(shortcutPath: string): Promise<ReforgedMacRuntime> {
-  return invoke<ReforgedMacRuntime>('set_reforged_macos_shortcut', { shortcutPath });
-}
-
-export async function openWoWSilicon(): Promise<string> {
-  return invoke<string>('open_wowsilicon_app');
-}
-
-export async function getRecentWoWSiliconShortcutDirectory(): Promise<string | null> {
-  return invoke<string | null>('get_recent_wowsilicon_shortcut_directory');
 }
 
 export async function openMinecraftLauncher(): Promise<string> {

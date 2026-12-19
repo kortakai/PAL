@@ -113,17 +113,6 @@ export type LocalReforgedAccount = {
   message?: string;
 };
 
-export type ReforgedMacRuntime = {
-  supported: boolean;
-  appleSilicon: boolean;
-  appInstalled: boolean;
-  appVersion?: string;
-  shortcutExportSupported: boolean;
-  appPath?: string;
-  launchShortcut?: string;
-  launchShortcutName?: string;
-};
-
 export type ReforgedServerAccount = {
   exists: boolean;
   username: string;
