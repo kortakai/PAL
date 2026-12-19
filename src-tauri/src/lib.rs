@@ -3270,7 +3270,7 @@ async fn repair_reforged_install(
         let reused = if manifest_file.path.starts_with("Data/") && manifest_file.path.to_ascii_lowercase().ends_with(".mpq") {
             let root = browser_archive_root(&app_handle, &manifest_file.sha256)?;
             if browser_archive_ready(&root, manifest_file)? {
-                reuse_archive(root, install_dir.clone(), (*manifest_file).clone()).await?
+                reuse_archive(root, install_dir.clone(), (**manifest_file).clone()).await?
             } else { false }
         } else { false };
         if reused {
@@ -4213,7 +4213,7 @@ fn copy_verified_archive(source_root: &Path, dest_root: &Path, file: &ShadowsMan
             let n = input.read(&mut buffer).map_err(|e| e.to_string())?;
             if n == 0 { break; }
             size += n as u64;
-            if Some(size) > file.size_bytes { return Ok(false); }
+            if file.size_bytes.map_or(true, |expected| size > expected) { return Ok(false); }
             output.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
             hasher.update(&buffer[..n]);
         }
@@ -4262,9 +4262,8 @@ fn cache_tree_bytes(path: &Path) -> Result<u64, String> {
     Ok(bytes)
 }
 
-async fn browser_storage_info(app: &tauri::AppHandle, clean: bool) -> Result<BrowserStorageInfo, String> {
-    let manifest = load_reforged_manifest().await?;
-    let keep: HashSet<String> = browser_archive_files(&manifest).iter().map(|f| f.sha256.to_ascii_lowercase()).collect();
+fn browser_storage_info(app: &tauri::AppHandle, manifest: &ReforgedManifest, clean: bool) -> Result<BrowserStorageInfo, String> {
+    let keep: HashSet<String> = browser_archive_files(manifest).iter().map(|f| f.sha256.to_ascii_lowercase()).collect();
     if keep.is_empty() { return Err("No current archive manifest.".into()); }
     let root = browser_cache_dir(app)?;
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
@@ -4287,7 +4286,8 @@ async fn browser_storage_info(app: &tauri::AppHandle, clean: bool) -> Result<Bro
 
 #[tauri::command]
 async fn reforged_browser_storage(app_handle: tauri::AppHandle) -> Result<BrowserStorageInfo, String> {
-    browser_storage_info(&app_handle, false).await
+    let manifest = load_reforged_manifest().await?;
+    browser_storage_info(&app_handle, &manifest, false)
 }
 
 #[tauri::command]
@@ -4306,7 +4306,7 @@ async fn reforged_browser_cleanup(app_handle: tauri::AppHandle) -> Result<Browse
     if manifest.source_sha256.as_deref() != Some(manifest_text_sha256(&live).as_str()) {
         return Err("Game manifest changed. Refresh the launcher before cleaning archives.".into());
     }
-    browser_storage_info(&app_handle, true).await
+    browser_storage_info(&app_handle, &manifest, true)
 }
 
 
@@ -4932,6 +4932,27 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_archive_import_checks_content_and_preserves_existing_files() {
+        let base = env::temp_dir().join(format!("pal-archive-test-{}", generate_uuid_v4()));
+        let source = base.join("source");
+        let dest = base.join("destination");
+        fs::create_dir_all(source.join("Data")).unwrap();
+        fs::create_dir_all(dest.join("Data")).unwrap();
+        let path = "Data/test.MPQ";
+        let expected = b"verified archive";
+        let file = ShadowsManifestFile { path:path.into(), url:None,
+            sha256:sha256_bytes(expected), size_bytes:Some(expected.len() as u64), required:true };
+        fs::write(source.join(path), expected).unwrap();
+        assert!(copy_verified_archive(&source, &dest, &file).unwrap());
+        assert_eq!(fs::read(dest.join(path)).unwrap(), expected);
+        fs::write(source.join(path), b"modified archive").unwrap();
+        assert!(!copy_verified_archive(&source, &dest, &file).unwrap());
+        assert_eq!(fs::read(dest.join(path)).unwrap(), expected);
+        assert!(!copy_verified_archive(&source, &source, &file).unwrap());
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn wowsilicon_shortcut_export_requires_bundled_generation_or_newer() {

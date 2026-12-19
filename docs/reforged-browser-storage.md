@@ -6,7 +6,7 @@ The existing published Windows manifest at `https://aethro.net/downloads/ar-laun
 - Download before playing: finish and verify the shared archive list before opening the game.
 - Verify & repair: rehash stored archives and replace damaged or absent ones.
 
-Archives with unchanged hashes are reused across restarts and game releases. Old hash directories are retained for now; do not assume disk usage equals the current manifest. Partial downloads resume on subsequent attempts. Windows native installation remains separate; deduplication/import, explicit pause and bandwidth controls, disk cleanup, addon overlays and account-specific settings synchronization remain separate implementation tasks.
+Archives with unchanged hashes are reused across restarts and game releases. Old hash directories are retained until explicit cleanup; do not assume disk usage equals the current manifest. Partial downloads resume on subsequent attempts. Windows and browser installs reuse verified copies, not hard links, and retain separate storage. Local browser addon overlays and server-side account-specific settings are handled separately.
 
 The website's cache install script must be run with `--manifest /path/to/current/reforged-client.json` after staging the exact same archives in the browser server's data root. It verifies that the full MPQ inventory matches before modifying the bridge. Do not use a bundled/stale manifest to deploy new game data. The embedded page requests matching archive ranges using a narrowly scoped Tauri IPC capability. Missing or incompatible archives fall back to authenticated streaming. Existing regular-browser caching is unchanged.
 
