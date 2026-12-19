@@ -4108,6 +4108,128 @@ fn launch_placeholder(game_id: String) -> Result<String, String> {
     Ok(format!("Launch flow placeholder for {game_id}"))
 }
 
+
+// Browser archive cache is intentionally independent of the webview's evictable
+// IndexedDB. A complete verified archive is immutable under its manifest hash.
+static BROWSER_DOWNLOAD: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn browser_archive_files(manifest: &ReforgedManifest) -> Vec<ShadowsManifestFile> {
+    reforged_manifest_files(manifest).iter().filter(|file| {
+        file.path.starts_with("Data/") && file.path.to_ascii_lowercase().ends_with(".mpq")
+    }).cloned().collect()
+}
+
+fn browser_archive_root(app: &tauri::AppHandle, hash: &str) -> Result<PathBuf, String> {
+    if !is_real_sha256(hash) {
+        return Err("Invalid archive version.".into());
+    }
+    Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?
+        .join("reforged-browser").join("archives").join(hash.to_ascii_lowercase()))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserArchiveStatus {
+    total_files: usize,
+    ready_files: usize,
+    total_bytes: u64,
+    ready_bytes: u64,
+}
+
+fn browser_archive_ready(root: &Path, file: &ShadowsManifestFile) -> Result<bool, String> {
+    let path = safe_join(root, &file.path)?;
+    Ok(path.metadata().ok().is_some_and(|m| m.is_file() && Some(m.len()) == file.size_bytes)
+        && fs::read_to_string(root.join("verified.sha256")).ok().as_deref() == Some(file.sha256.as_str()))
+}
+
+#[tauri::command]
+async fn reforged_browser_status(app_handle: tauri::AppHandle) -> Result<BrowserArchiveStatus, String> {
+    let manifest = load_reforged_manifest().await?;
+    let files = browser_archive_files(&manifest);
+    let mut status = BrowserArchiveStatus { total_files: files.len(), ready_files: 0,
+        total_bytes: 0, ready_bytes: 0 };
+    for file in files {
+        let size = file.size_bytes.ok_or("Missing archive size.")?;
+        status.total_bytes += size;
+        if browser_archive_ready(&browser_archive_root(&app_handle, &file.sha256)?, &file)? {
+            status.ready_files += 1;
+            status.ready_bytes += size;
+        }
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+async fn reforged_browser_download(app_handle: tauri::AppHandle, verify: bool) -> Result<BrowserArchiveStatus, String> {
+    let _guard = BROWSER_DOWNLOAD.get_or_init(|| Mutex::new(())).try_lock()
+        .map_err(|_| "Reforged browser downloads are already running.".to_string())?;
+    let manifest = load_reforged_manifest().await?;
+    let files = browser_archive_files(&manifest);
+    if files.is_empty() { return Err("The game manifest does not contain browser archives.".into()); }
+    let total_bytes = files.iter().filter_map(|f| f.size_bytes).sum::<u64>();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(DOWNLOAD_CONNECT_TIMEOUT_SECONDS))
+        .timeout(Duration::from_secs(REFORGED_DOWNLOAD_TIMEOUT_SECONDS))
+        .redirect(reqwest::redirect::Policy::none())
+        .build().map_err(|e| e.to_string())?;
+    let mut ready_bytes = 0;
+    for (index, file) in files.iter().enumerate() {
+        let root = browser_archive_root(&app_handle, &file.sha256)?;
+        let path = safe_join(&root, &file.path)?;
+        let marker = root.join("verified.sha256");
+        let size = file.size_bytes.ok_or("Missing archive size.")?;
+        let ready = browser_archive_ready(&root, file)?;
+        let mut valid = ready && !verify;
+        if !valid && path.is_file() && path.metadata().map(|m| m.len()).ok() == Some(size) {
+            let check_path = path.clone();
+            let expected = file.sha256.clone();
+            valid = tauri::async_runtime::spawn_blocking(move || {
+                sha256_file(&check_path).map(|hash| hash.eq_ignore_ascii_case(&expected))
+            }).await.map_err(|e| e.to_string())??;
+        }
+        if !valid {
+            let _ = fs::remove_file(&marker);
+            download_manifest_file(&client, &root, file, "Reforged", REFORGED_DOWNLOAD_PATH_PREFIX,
+                Some(DownloadProgress {
+                    app_handle: &app_handle, event_name: "reforged-browser-progress",
+                    current_file: file.path.clone(), current_index: index + 1,
+                    total_files: files.len(), downloaded_before_file: ready_bytes, total_bytes,
+                })).await?;
+        }
+        fs::write(&marker, &file.sha256).map_err(|e| e.to_string())?;
+        ready_bytes += size;
+        emit_managed_progress(&app_handle, "reforged-browser-progress", "installing",
+            format!("Verified {}", file.path), Some(file.path.clone()), index + 1, files.len(),
+            ready_bytes, total_bytes);
+    }
+    Ok(BrowserArchiveStatus { total_files: files.len(), ready_files: files.len(), total_bytes, ready_bytes })
+}
+
+// The remote game window receives only MPQ bytes from the current manifest.
+// It cannot select arbitrary local files, start downloads or access launcher tokens.
+#[tauri::command]
+async fn reforged_browser_read(app_handle: tauri::AppHandle, path: String, version: String,
+    offset: u64, count: u32) -> Result<tauri::ipc::Response, String> {
+    if count == 0 || count > 1048576 { return Err("Invalid archive range.".into()); }
+    let manifest = load_reforged_manifest().await?;
+    let file = browser_archive_files(&manifest).into_iter().find(|f| {
+        f.path == path && f.sha256.eq_ignore_ascii_case(&version)
+    }).ok_or("Archive version unavailable.")?;
+    let size = file.size_bytes.ok_or("Missing archive size.")?;
+    if offset.checked_add(count as u64).is_none_or(|end| end > size) {
+        return Err("Invalid archive range.".into());
+    }
+    let root = browser_archive_root(&app_handle, &file.sha256)?;
+    if !browser_archive_ready(&root, &file)? { return Err("Archive is not downloaded.".into()); }
+    let path = safe_join(&root, &file.path)?;
+    let mut archive = tokio::fs::File::open(path).await.map_err(|e| e.to_string())?;
+    use tokio::io::AsyncSeekExt;
+    archive.seek(std::io::SeekFrom::Start(offset)).await.map_err(|e| e.to_string())?;
+    let mut bytes = vec![0; count as usize];
+    archive.read_exact(&mut bytes).await.map_err(|e| e.to_string())?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 #[tauri::command]
 fn reforged_platform() -> &'static str {
     std::env::consts::OS
@@ -4131,6 +4253,9 @@ pub fn run() {
             check_shadows_install,
             repair_shadows_install,
             reforged_platform,
+            reforged_browser_status,
+            reforged_browser_download,
+            reforged_browser_read,
             check_reforged_install,
             check_reforged_manifest_update,
             repair_reforged_install,

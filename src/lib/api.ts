@@ -632,6 +632,14 @@ export async function getDominionAccess(session: AuthSession): Promise<DominionA
   return normalizeDominionAccess(response);
 }
 
+export type ReforgedBrowserStatus = { totalFiles: number; readyFiles: number; totalBytes: number; readyBytes: number };
+export async function getReforgedBrowserStatus(): Promise<ReforgedBrowserStatus> {
+  return invoke<ReforgedBrowserStatus>('reforged_browser_status');
+}
+export async function downloadReforgedBrowser(verify = false): Promise<ReforgedBrowserStatus> {
+  return invoke<ReforgedBrowserStatus>('reforged_browser_download', { verify });
+}
+
 export async function getReforgedPlatform(): Promise<string> {
   return invoke<string>('reforged_platform');
 }

@@ -28,5 +28,5 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     fs::write(out_dir.join("patched_lib.rs"), source).expect("Unable to write patched library");
 
-    tauri_build::build()
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&["reforged_browser_read"]))).expect("Unable to build launcher permissions");
 }

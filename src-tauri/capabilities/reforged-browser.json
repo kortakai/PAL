@@ -1,0 +1,16 @@
+{
+  "identifier": "reforged-browser-archive-read",
+  "description": "Read only version-matched Reforged archive ranges from the embedded game",
+  "windows": [
+    "reforged-browser"
+  ],
+  "local": false,
+  "remote": {
+    "urls": [
+      "https://reforged.playaethro.online/*"
+    ]
+  },
+  "permissions": [
+    "allow-reforged-browser-read"
+  ]
+}

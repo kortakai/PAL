@@ -37,6 +37,9 @@ import {
   getLauncherNews,
   getReforgedProfile,
   getReforgedPlatform,
+  getReforgedBrowserStatus,
+  downloadReforgedBrowser,
+  type ReforgedBrowserStatus,
   requestReforgedBrowserLaunch,
   openMinecraftLauncher,
   openReforgedClient,
@@ -216,6 +219,28 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
   const [reforgedClientChoice, setReforgedClientChoice] = useState<'windows' | 'browser'>(() =>
     localStorage.getItem('aethro.reforged.client.v3') === 'browser' ? 'browser' : 'windows');
   const browserMode = reforgedPlatform !== 'windows' || reforgedClientChoice === 'browser';
+  const [browserStatus, setBrowserStatus] = useState<ReforgedBrowserStatus | null>(null);
+  const [browserDownloading, setBrowserDownloading] = useState(false);
+  const [browserProgress, setBrowserProgress] = useState<ShadowsRepairProgress | null>(null);
+  useEffect(() => {
+    if (view !== 'reforged' || !browserMode) return;
+    void getReforgedBrowserStatus().then(setBrowserStatus).catch(() => setBrowserStatus(null));
+    const unsubscribe = listen<ShadowsRepairProgress>('reforged-browser-progress', event => setBrowserProgress(event.payload));
+    return () => { void unsubscribe.then(fn => fn()); };
+  }, [view, browserMode]);
+
+  async function prepareBrowserArchives(verify = false, playAfter = false) {
+    if (browserDownloading) return;
+    setBrowserDownloading(true);
+    setBrowserProgress(null);
+    setReforgedError(null);
+    try {
+      setBrowserStatus(await downloadReforgedBrowser(verify));
+      if (playAfter) await launchReforgedBrowser();
+    } catch (err) {
+      setReforgedError(err instanceof Error ? err.message : String(err));
+    } finally { setBrowserDownloading(false); }
+  }
 
   useEffect(() => {
     void getReforgedPlatform().then(setReforgedPlatform).catch(() => setReforgedPlatform('unknown'));
@@ -1574,12 +1599,16 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
           {clientSelector}
           <section className="blade-reforged-news"><div className="blade-card-heading"><h2>Reforged news</h2><button onClick={() => navigate('news')}>All updates →</button></div>{news.filter(item => item.feedId === 'aethro-reforged').slice(0, 3).map(item => <button className="blade-reforged-news-item" key={item.id} onClick={() => void openExternal(item.url)}><span><small>{item.source === 'forum' ? 'Community forums' : item.feedName} · {formatDate(item.publishedAt)}</small><strong>{item.title}</strong><em>{item.summary}</em></span><ArrowUpRight size={15} /></button>)}{!news.some(item => item.feedId === 'aethro-reforged') && <p>Aethro: Reforged announcements will appear here.</p>}</section>
           {!browserMode && <section className="blade-runtime-card"><div className="blade-card-heading"><h2>Windows client</h2><button onClick={() => navigate('settings')}>Client settings →</button></div><div className="blade-progress-track"><span style={{width: `${progressPercent}%`}} /></div><p>{reforgedProgress?.message || (reforgedClientReady ? 'Files verified' : progressDetail)}</p><button onClick={() => navigate('downloads')}>View downloads →</button></section>}
-          {browserMode && <section className="blade-runtime-card"><div className="blade-card-heading"><h2>Integrated browser</h2></div><p>Use your Aethro account to open Reforged inside PAL.</p></section>}
+          {browserMode && <section className="blade-runtime-card"><div className="blade-card-heading"><h2>Integrated browser</h2></div><p>Use your Aethro account to open Reforged inside PAL.</p><div className="patch-actions">
+            <button onClick={() => void launchReforgedBrowser()} disabled={launchingReforged}>Quick Play</button>
+            <button onClick={() => { void launchReforgedBrowser(); void prepareBrowserArchives(); }} disabled={launchingReforged || browserDownloading}>Play &amp; download</button>
+            <button onClick={() => void prepareBrowserArchives(false, true)} disabled={launchingReforged || browserDownloading}>Download before playing</button>
+          </div></section>}
         </div>}
-        downloads={browserMode ? <div className="hub-downloads-content"><article className="hub-download-item"><div><h3>Browser downloads</h3><p>Asset streaming is managed in the game window. Launcher-managed downloads are not connected yet.</p></div></article></div> : <div className="hub-downloads-content"><article className="hub-download-item"><div><span className="hub-kicker">REFORGED CLIENT</span><h3>{hasReforgedUpdate ? 'Update available' : reforgedInstallState === 'checking' ? 'Checking manifest' : hasReforgedClient ? updatesReady ? 'Up to date' : 'Installed' : 'Not installed'}</h3><p>{reforgedProgress?.message || progressDetail}</p></div><div className="hub-download-progress"><div className="blade-progress-track"><span style={{ width: `${progressPercent}%` }} /></div><div className="blade-progress-label"><span>{reforgedProgress?.currentFile || (reforgedCheck ? `${reforgedCheck.okFiles}/${reforgedCheck.totalFiles} files verified` : statusMessage)}</span><strong>{progressPercent}%</strong></div></div><div className="hub-download-actions"><button className="secondary" onClick={() => void verifyReforgedFiles()} disabled={!hasReforgedDestination || checkingReforgedFiles || repairingReforgedFiles}>{checkingReforgedFiles ? 'Checking…' : 'Check all files'}</button><button onClick={() => void repairReforgedFiles()} disabled={!hasReforgedDestination || checkingReforgedFiles || repairingReforgedFiles}>{repairingReforgedFiles ? 'Updating…' : hasReforgedClient ? 'Install update / repair' : 'Install Reforged'}</button></div></article></div>}
+        downloads={browserMode ? <div className="hub-downloads-content"><article className="hub-download-item"><div><h3>Browser downloads</h3><p>{browserProgress?.message || (browserStatus ? `${browserStatus.readyFiles}/${browserStatus.totalFiles} archives stored · ${formatBytes(browserStatus.readyBytes)} / ${formatBytes(browserStatus.totalBytes)}` : 'Checking archive manifest…')}</p><progress max={browserProgress?.totalBytes || browserStatus?.totalBytes || 1} value={browserProgress?.downloadedBytes ?? browserStatus?.readyBytes ?? 0} /></div><div className="hub-download-actions"><button disabled={browserDownloading} onClick={() => void prepareBrowserArchives()}>Download all archives</button><button className="secondary" disabled={browserDownloading} onClick={() => void prepareBrowserArchives(true)}>Verify &amp; repair</button></div></article></div> : <div className="hub-downloads-content"><article className="hub-download-item"><div><span className="hub-kicker">REFORGED CLIENT</span><h3>{hasReforgedUpdate ? 'Update available' : reforgedInstallState === 'checking' ? 'Checking manifest' : hasReforgedClient ? updatesReady ? 'Up to date' : 'Installed' : 'Not installed'}</h3><p>{reforgedProgress?.message || progressDetail}</p></div><div className="hub-download-progress"><div className="blade-progress-track"><span style={{ width: `${progressPercent}%` }} /></div><div className="blade-progress-label"><span>{reforgedProgress?.currentFile || (reforgedCheck ? `${reforgedCheck.okFiles}/${reforgedCheck.totalFiles} files verified` : statusMessage)}</span><strong>{progressPercent}%</strong></div></div><div className="hub-download-actions"><button className="secondary" onClick={() => void verifyReforgedFiles()} disabled={!hasReforgedDestination || checkingReforgedFiles || repairingReforgedFiles}>{checkingReforgedFiles ? 'Checking…' : 'Check all files'}</button><button onClick={() => void repairReforgedFiles()} disabled={!hasReforgedDestination || checkingReforgedFiles || repairingReforgedFiles}>{repairingReforgedFiles ? 'Updating…' : hasReforgedClient ? 'Install update / repair' : 'Install Reforged'}</button></div></article></div>}
         summary={<div className="hub-roster">{reforgedProfileLoading ? <p>Loading characters…</p> : reforgedProfile?.characters.length ? reforgedProfile.characters.slice(0, 5).map(character => <div className="hub-character" key={character.id}><span className="hub-character-initial">{character.name.slice(0, 1)}</span><div><strong>{character.name}</strong><small>Level {character.level} · {character.online ? 'Online' : 'Offline'}</small></div></div>) : <p>Your characters will appear here when your account is connected and your roster is available.</p>}</div>}
       >
-        {browserMode ? <section className="reforged-layout"><div className="panel">{clientSelector}<p>Browser settings and asset management will use this client.</p></div></section> : <section className="reforged-layout">
+        {browserMode ? <section className="reforged-layout"><div className="panel">{clientSelector}<p>Downloaded archives are stored in PAL's persistent local data folder and reused on later launches. The game can stream assets while a download is running.</p></div></section> : <section className="reforged-layout">
           <div className="panel">
             <div className="panel-heading">
               <h2>Client</h2>
