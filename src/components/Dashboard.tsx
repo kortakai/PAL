@@ -1205,21 +1205,17 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
     setReforgedError(null);
 
     try {
-      if (!skipPasswordCheck) {
-        const profile = reforgedProfileLoaded && reforgedProfile
-          ? reforgedProfile
-          : await loadReforgedProfile();
-        if (!profile) return;
-
-        if (!profile.account.passwordSet) {
-          setReforgedUsername(profile.account.username === 'Not created yet' ? '' : profile.account.username);
-          setReforgedPasswordError(null);
-          setReforgedPasswordDialogOpen(true);
-          return;
-        }
-      }
-
+      const profile = await loadReforgedProfile();
+      if (!profile) return;
       const launchPreparation = await prepareReforgedLaunch(reforgedCheck?.manifestSha256);
+      const ssoProtocol = profile.ssoProtocol === 1 && launchPreparation.ssoProtocol === 1 ? 1 : undefined;
+
+      if (!skipPasswordCheck && !ssoProtocol && !profile.account.passwordSet) {
+        setReforgedUsername(profile.account.username === 'Not created yet' ? '' : profile.account.username);
+        setReforgedPasswordError(null);
+        setReforgedPasswordDialogOpen(true);
+        return;
+      }
       const canLaunchWithoutRepair = launchPreparation.ready;
 
       if (!canLaunchWithoutRepair) {
@@ -1233,7 +1229,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
         await refreshReforgedAccount();
       }
 
-      await withFreshSession((activeSession) => openReforgedClient(activeSession));
+      await withFreshSession((activeSession) => openReforgedClient(activeSession, ssoProtocol));
     } catch (err) {
       setReforgedInstallState('failed');
       setReforgedError(err instanceof Error ? err.message : String(err || 'Unable to open Reforged.'));

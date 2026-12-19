@@ -429,9 +429,10 @@ export async function openMinecraftLauncher(): Promise<string> {
   return invoke<string>('open_minecraft_launcher');
 }
 
-export async function openReforgedClient(session: AuthSession): Promise<string> {
+export async function openReforgedClient(session: AuthSession, ssoProtocol?: number): Promise<string> {
   return invoke<string>('open_reforged_client', {
-    accessToken: session.accessToken
+    accessToken: session.accessToken,
+    ssoProtocol
   });
 }
 
@@ -539,6 +540,7 @@ function normalizeReforgedProfile(response: unknown): ReforgedProfile {
 
   return {
     account: normalizeReforgedAccount(candidate.account),
+    ssoProtocol: numberFrom(candidate.ssoProtocol),
     characters: rawCharacters
       .map(normalizeReforgedCharacter)
       .filter((character): character is ReforgedCharacter => Boolean(character)),

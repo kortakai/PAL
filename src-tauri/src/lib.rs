@@ -208,6 +208,7 @@ struct ReforgedManifest {
 struct ReforgedManifestLaunch {
     executable: Option<String>,
     args: Option<Vec<String>>,
+    sso_protocol: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -237,9 +238,92 @@ struct ShadowsManifestFile {
     required: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ReforgedLaunchAuthorizationResponse {
     allowed: bool,
+    sso: Option<ReforgedSsoCredential>,
+}
+
+// Deliberately not Debug or Serialize: credentials stay in the Rust backend.
+#[derive(Deserialize)]
+struct ReforgedSsoCredential {
+    protocol: u32,
+    account: String,
+    selector: String,
+    x: String,
+}
+
+impl ReforgedSsoCredential {
+    fn handoff(&self) -> Result<String, String> {
+        if self.protocol != 1
+            || !(1..=32).contains(&self.account.len())
+            || !self.account.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            || self.selector.len() != 33
+            || !self.selector.starts_with('@')
+            || !self.selector.as_bytes()[1..].iter().all(|b| b.is_ascii_hexdigit())
+            || self.x.len() != 40
+            || !self.x.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("Reforged returned an invalid secure login credential.".to_string());
+        }
+        let issued = SystemTime::now().duration_since(UNIX_EPOCH)
+            .map_err(|_| "Check your computer's date and time.".to_string())?.as_secs();
+        Ok(format!("AETHRO-SSO-1\n{}\n{}\n{}\n{}\n", self.account, self.selector, self.x, issued))
+    }
+}
+
+const REFORGED_SSO_ENV: &str = "AETHRO_REFORGED_SSO";
+#[cfg(target_os = "macos")]
+const REFORGED_SSO_FILE: &str = ".aethro-launcher-sso";
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn configure_reforged_sso(command: &mut Command, handoff: Option<&str>) {
+    command.env_remove(REFORGED_SSO_ENV);
+    if let Some(handoff) = handoff {
+        command.env(REFORGED_SSO_ENV, handoff);
+    }
+}
+
+// WoWSilicon is opened via a macOS Shortcut, not a child process that
+// inherits PAL's environment. Use an exclusive, owner-only, short-lived
+// handoff in the selected game directory instead.
+#[cfg(target_os = "macos")]
+fn write_reforged_mac_sso(install_dir: &Path, handoff: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let path = install_dir.join(REFORGED_SSO_FILE);
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        if !metadata.is_file() || metadata.modified().ok()
+            .and_then(|time| time.elapsed().ok()).map_or(true, |age| age < Duration::from_secs(300))
+        {
+            return Err("A Reforged secure login is already pending. Finish opening the game or try again in five minutes.".to_string());
+        }
+        fs::remove_file(&path).map_err(|_| "Unable to remove an expired Reforged login handoff.".to_string())?;
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(&path).map_err(|_| "Unable to create the private Reforged login handoff.".to_string())?;
+    let metadata = match file.metadata() {
+        Ok(metadata) if metadata.permissions().mode() & 0o077 == 0 => metadata,
+        _ => {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err("The Reforged installation volume does not support private login files.".to_string());
+        }
+    };
+    if file.write_all(handoff.as_bytes()).is_err() || file.sync_all().is_err() {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err("Unable to write the Reforged login handoff.".to_string());
+    }
+    drop(file);
+    let cleanup = path.clone();
+    let identity = (metadata.dev(), metadata.ino());
+    tauri::async_runtime::spawn(async move {
+        sleep(Duration::from_secs(300)).await;
+        if fs::symlink_metadata(&cleanup).ok().is_some_and(|m| (m.dev(), m.ino()) == identity) {
+            let _ = fs::remove_file(cleanup);
+        }
+    });
+    Ok(path)
 }
 
 #[derive(Debug, Serialize)]
@@ -248,6 +332,7 @@ struct ReforgedLaunchPreparation {
     manifest_sha256: Option<String>,
     ready: bool,
     missing_critical_files: usize,
+    sso_protocol: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1859,9 +1944,8 @@ fn require_verified_and_authorized_launch(verification_ready: bool, authorizatio
     Ok(())
 }
 
-fn parse_reforged_launch_authorization(body: &str) -> Result<bool, String> {
+fn parse_reforged_launch_authorization(body: &str) -> Result<ReforgedLaunchAuthorizationResponse, String> {
     serde_json::from_str::<ReforgedLaunchAuthorizationResponse>(body)
-        .map(|response| response.allowed)
         .map_err(|_| "Reforged launch authorization returned an invalid response.".to_string())
 }
 
@@ -1869,7 +1953,8 @@ async fn authorize_reforged_launch(
     access_token: &str,
     device_id: &str,
     manifest_sha256: &str,
-) -> Result<(), String> {
+    sso_protocol: Option<u32>,
+) -> Result<Option<String>, String> {
     if access_token.trim().is_empty() {
         return Err("Reforged launch authorization requires an active Aethro session.".to_string());
     }
@@ -1878,14 +1963,18 @@ async fn authorize_reforged_launch(
         .timeout(Duration::from_secs(HTTP_TIMEOUT_SECONDS))
         .build()
         .map_err(|e| format!("Unable to create Reforged authorization client: {e}"))?;
+    let mut payload = serde_json::json!({
+        "device_id": device_id,
+        "manifest_sha256": manifest_sha256,
+        "launcher_version": env!("CARGO_PKG_VERSION"),
+    });
+    if sso_protocol == Some(1) {
+        payload["sso_protocol"] = serde_json::json!(1);
+    }
     let response = client
         .post(REFORGED_LAUNCH_AUTHORIZATION_URL)
         .bearer_auth(access_token)
-        .json(&serde_json::json!({
-            "device_id": device_id,
-            "manifest_sha256": manifest_sha256,
-            "launcher_version": env!("CARGO_PKG_VERSION"),
-        }))
+        .json(&payload)
         .send()
         .await
         .map_err(|_| "Unable to reach Reforged launch authorization. The game was not launched.".to_string())?;
@@ -1899,8 +1988,14 @@ async fn authorize_reforged_launch(
         .text()
         .await
         .map_err(|_| "Unable to read Reforged launch authorization. The game was not launched.".to_string())?;
-    let allowed = parse_reforged_launch_authorization(&body)?;
-    require_verified_and_authorized_launch(true, allowed)
+    let authorization = parse_reforged_launch_authorization(&body)?;
+    require_verified_and_authorized_launch(true, authorization.allowed)?;
+    if sso_protocol == Some(1) {
+        let credential = authorization.sso
+            .ok_or_else(|| "Reforged secure login is unavailable. Try launching again.".to_string())?;
+        return credential.handoff().map(Some);
+    }
+    Ok(None)
 }
 
 fn prepare_reforged_install_for_launch(install_dir: &Path) -> Result<(), String> {
@@ -1955,10 +2050,12 @@ fn launch_reforged_with_wine(
     install_dir: &Path,
     executable_path: &Path,
     launch_args: &[String],
+    handoff: Option<&str>,
 ) -> Result<(), String> {
     let wine_prefix = reforged_wine_prefix(app_handle)?;
-    Command::new("wine")
-        .env("WINEPREFIX", &wine_prefix)
+    let mut command = Command::new("wine");
+    configure_reforged_sso(&mut command, handoff);
+    command.env("WINEPREFIX", &wine_prefix)
         .current_dir(install_dir)
         .arg(executable_path)
         .args(launch_args)
@@ -3248,6 +3345,7 @@ async fn prepare_reforged_launch(
         .unwrap_or(true);
 
     Ok(ReforgedLaunchPreparation {
+        sso_protocol: manifest.launch.as_ref().and_then(|launch| launch.sso_protocol),
         manifest_sha256: manifest.source_sha256,
         ready: !update_available && ready_manifest_matches,
         missing_critical_files: usize::from(update_available || !ready_manifest_matches),
@@ -3405,6 +3503,7 @@ async fn open_minecraft_launcher(app_handle: tauri::AppHandle) -> Result<String,
 async fn open_reforged_client(
     app_handle: tauri::AppHandle,
     access_token: String,
+    sso_protocol: Option<u32>,
 ) -> Result<String, String> {
     let install_dir = required_reforged_install_dir(&app_handle)?;
     let manifest = load_reforged_manifest().await?;
@@ -3433,13 +3532,19 @@ async fn open_reforged_client(
         .and_then(|launch| launch.args.clone())
         .unwrap_or_default();
     let device_id = load_or_create_reforged_device_id(&app_handle)?;
-    authorize_reforged_launch(&access_token, &device_id, manifest_sha256).await?;
+    if sso_protocol.is_some() && (sso_protocol != Some(1)
+        || manifest.launch.as_ref().and_then(|launch| launch.sso_protocol) != Some(1))
+    {
+        return Err("The installed Reforged client does not support this secure login protocol.".to_string());
+    }
+    let handoff = authorize_reforged_launch(&access_token, &device_id, manifest_sha256, sso_protocol).await?;
 
     #[cfg(target_os = "windows")]
     {
         disable_reforged_d3d9_dll(&install_dir)?;
-        Command::new(&executable_path)
-            .current_dir(&install_dir)
+        let mut command = Command::new(&executable_path);
+        configure_reforged_sso(&mut command, handoff.as_deref());
+        command.current_dir(&install_dir)
             .args(launch_args)
             .spawn()
             .map_err(|e| format!("Unable to open {}: {e}", executable_path.display()))?;
@@ -3460,10 +3565,17 @@ async fn open_reforged_client(
             .or_else(|| shortcut_path.file_stem().map(|name| name.to_string_lossy().to_string()))
             .ok_or_else(|| "The saved WoWSilicon shortcut has no name. Select it again in Reforged setup.".to_string())?;
         let shortcut_url = format!("shortcuts://run-shortcut?name={}", urlencoding::encode(&shortcut_name));
+        let pending = handoff.as_deref()
+            .map(|value| write_reforged_mac_sso(&install_dir, value)).transpose()?;
         let status = Command::new("/usr/bin/open")
             .arg(shortcut_url)
-            .status()
-            .map_err(|error| format!("Unable to launch the Reforged WoWSilicon profile: {error}"))?;
+            .status();
+        if !status.as_ref().is_ok_and(|status| status.success()) {
+            if let Some(path) = pending {
+                let _ = fs::remove_file(path);
+            }
+        }
+        let status = status.map_err(|error| format!("Unable to launch the Reforged WoWSilicon profile: {error}"))?;
         if status.success() {
             return Ok("Aethro: Reforged opened through WoWSilicon.".to_string());
         }
@@ -3477,6 +3589,7 @@ async fn open_reforged_client(
             &install_dir,
             &executable_path,
             &launch_args,
+            handoff.as_deref(),
         )?;
         return Ok("Aethro: Reforged opened through Wine.".to_string());
     }
@@ -4104,7 +4217,7 @@ mod tests {
             game_id: Some("reforged".to_string()),
             channel: Some("stable-client".to_string()),
             display_name: Some("Aethro: Reforged".to_string()),
-            launch: Some(ReforgedManifestLaunch { executable: Some("Wow.exe".to_string()), args: None }),
+            launch: Some(ReforgedManifestLaunch { executable: Some("Wow.exe".to_string()), args: None, sso_protocol: None }),
             files: Some(vec![ShadowsManifestFile {
                 path: "Wow.exe".to_string(),
                 url: None,
@@ -4121,11 +4234,28 @@ mod tests {
     }
 
     #[test]
+    fn launcher_sso_handoff_requires_valid_protocol_and_fields() {
+        let response = parse_reforged_launch_authorization(&format!(
+            r#"{{"allowed":true,"sso":{{"protocol":1,"account":"ARTHOS","selector":"@{}","x":"{}"}}}}"#,
+            "A".repeat(32), "b".repeat(40)
+        )).expect("parse SSO");
+        let mut credential = response.sso.expect("SSO credential");
+        let handoff = credential.handoff().expect("valid handoff");
+        assert!(handoff.starts_with("AETHRO-SSO-1\nARTHOS\n@"));
+        assert_eq!(handoff.lines().count(), 5);
+        credential.account = "BAD\nACCOUNT".to_string();
+        assert!(credential.handoff().is_err());
+        credential.account = "ARTHOS".to_string();
+        credential.protocol = 2;
+        assert!(credential.handoff().is_err());
+    }
+
+    #[test]
     fn rejected_authorization_blocks_launch() {
         let allowed = parse_reforged_launch_authorization(r#"{"allowed":false}"#)
             .expect("parse authorization response");
-        assert!(!allowed);
-        assert!(require_verified_and_authorized_launch(true, allowed).is_err());
+        assert!(!allowed.allowed);
+        assert!(require_verified_and_authorized_launch(true, allowed.allowed).is_err());
     }
 
     #[test]
@@ -4139,7 +4269,7 @@ mod tests {
             game_id: Some("reforged".to_string()),
             channel: Some("stable-client".to_string()),
             display_name: Some("Aethro: Reforged".to_string()),
-            launch: Some(ReforgedManifestLaunch { executable: Some("Wow.exe".to_string()), args: None }),
+            launch: Some(ReforgedManifestLaunch { executable: Some("Wow.exe".to_string()), args: None, sso_protocol: None }),
             files: Some(vec![ShadowsManifestFile {
                 path: "Wow.exe".to_string(),
                 url: None,
@@ -4153,7 +4283,7 @@ mod tests {
             .expect("verify approved client");
         let allowed = parse_reforged_launch_authorization(r#"{"allowed":true}"#)
             .expect("parse authorization response");
-        assert!(require_verified_and_authorized_launch(verification.ready, allowed).is_ok());
+        assert!(require_verified_and_authorized_launch(verification.ready, allowed.allowed).is_ok());
         fs::remove_dir_all(temp_dir).expect("remove test directory");
     }
 }

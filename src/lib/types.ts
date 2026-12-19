@@ -151,6 +151,7 @@ export type ReforgedProfile = {
   account: ReforgedServerAccount;
   characters: ReforgedCharacter[];
   charactersAvailable: boolean;
+  ssoProtocol?: number;
 };
 
 export type ShadowsRepairProgress = {
@@ -182,6 +183,7 @@ export type ReforgedLaunchPreparation = {
   manifestSha256?: string;
   ready: boolean;
   missingCriticalFiles: number;
+  ssoProtocol?: number;
 };
 
 export type ReforgedManifestUpdate = {
