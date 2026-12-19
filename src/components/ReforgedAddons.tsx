@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import './reforged-addons.css';
 
 type Release = { id: number; folder: string; name: string; author: string; description: string; version: string; category: string; windows: boolean; browser: boolean };
@@ -16,6 +17,20 @@ export function ReforgedAddons({browser,openExternal}:{browser:boolean;openExter
   const [notice,setNotice] = useState('');
   const [busy,setBusy] = useState(false);
   const [loading,setLoading] = useState(true);
+  const [autoUpdate,setAutoUpdate] = useState(()=>localStorage.getItem('aethro.reforged.addon-auto.v1')==='1');
+  async function importZip() {
+    const path=await openDialog({title:'Import Reforged addon ZIP',multiple:false,directory:false,filters:[{name:'Addon ZIP',extensions:['zip']}]});
+    if(typeof path!=='string') return;
+    if(!window.confirm('Install this local addon? Only import addons from authors you trust.')) return;
+    setBusy(true);setError('');setNotice('');
+    try{await invoke('reforged_addon_import',{browser,zipPath:path});await refresh();setNotice('Addon imported. Restart Reforged to load it.');}
+    catch(e){setError(String(e));}finally{setBusy(false);}
+  }
+  async function updateAll() {
+    setBusy(true);setError('');setNotice('');
+    try{const n=await invoke<number>('reforged_addon_update_all',{browser});await refresh();setNotice(n+' addons updated.');}
+    catch(e){setError(String(e));}finally{setBusy(false);}
+  }
   async function refresh() {
     setLoading(true); setError('');
     const [a,b] = await Promise.allSettled([invoke<Catalog>('reforged_addon_catalog'),invoke<Installed[]>('reforged_addon_list',{browser})]);
@@ -44,6 +59,7 @@ export function ReforgedAddons({browser,openExternal}:{browser:boolean;openExter
     <div className="hub-panel-heading"><div><span className="hub-kicker">REFORGED · {browser?'BROWSER':'WINDOWS'}</span><h2>Addon Manager</h2></div><button onClick={()=>void refresh()} disabled={busy||loading}>Refresh</button></div>
     <div className="pal-addon-tabs" aria-label="Addon categories">{sections.map(s=><button key={s.id} aria-pressed={section===s.id} onClick={()=>setSection(s.id)}>{s.label}</button>)}</div>
     <div className="pal-addon-tools"><input aria-label="Search addons" placeholder="Search addons" value={search} onChange={e=>setSearch(e.target.value)}/><button onClick={()=>void openExternal('https://playaethro.online/games/reforged/addons')}>Website library ↗</button></div>
+    <div className="pal-addon-actions"><button disabled={busy} onClick={()=>void importZip()}>Import ZIP</button><button disabled={busy} onClick={()=>void updateAll()}>Update all</button><label><input type="checkbox" checked={autoUpdate} onChange={e=>{setAutoUpdate(e.target.checked);localStorage.setItem('aethro.reforged.addon-auto.v1',e.target.checked?'1':'0');}}/> Update library addons before launching</label></div>
     {browser&&<p className="pal-addon-note">Browser addons are loaded at game startup. Restart the game after installing or updating addons.</p>}
     {error&&<p className="error" role="alert">{error}</p>}{notice&&<p role="status">{notice}</p>}{loading&&<p>Loading addons…</p>}
     <div className="pal-addon-grid">

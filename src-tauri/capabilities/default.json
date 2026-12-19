@@ -46,6 +46,8 @@
     "allow-reforged-addon-catalog",
     "allow-reforged-addon-list",
     "allow-reforged-addon-install",
-    "allow-reforged-addon-remove"
+    "allow-reforged-addon-remove",
+    "allow-reforged-addon-import",
+    "allow-reforged-addon-update-all"
   ]
 }

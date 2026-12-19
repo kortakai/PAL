@@ -1,4 +1,5 @@
 import { GameHub, type HubTab } from './GameHub';
+import { invoke } from '@tauri-apps/api/core';
 import { ReforgedAddons } from './ReforgedAddons';
 import HomeIcon from 'lucide-react/dist/esm/icons/home.js';
 import Gamepad2 from 'lucide-react/dist/esm/icons/gamepad-2.js';
@@ -1203,6 +1204,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
         await existing.setFocus();
         return;
       }
+      await updateOptionalAddonsBeforeLaunch(true);
       const url = await withFreshSession(requestReforgedBrowserLaunch);
       const browser = new WebviewWindow('reforged-browser', {
         url, title: 'Aethro: Reforged', width: 1440, height: 900,
@@ -1217,6 +1219,12 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
     } finally {
       setLaunchingReforged(false);
     }
+  }
+
+  async function updateOptionalAddonsBeforeLaunch(browser: boolean) {
+    if (localStorage.getItem('aethro.reforged.addon-auto.v1') !== '1') return;
+    try { await invoke('reforged_addon_update_all', { browser }); }
+    catch (error) { console.warn('Optional addon update unavailable:', error); }
   }
 
   async function launchReforgedClient(skipPasswordCheck = false) {
@@ -1249,6 +1257,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
         await refreshReforgedAccount();
       }
 
+      await updateOptionalAddonsBeforeLaunch(false);
       await withFreshSession((activeSession) => openReforgedClient(activeSession, ssoProtocol));
     } catch (err) {
       setReforgedInstallState('failed');

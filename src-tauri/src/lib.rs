@@ -4567,6 +4567,95 @@ async fn reforged_browser_addon_read(app_handle: tauri::AppHandle, path: String,
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+
+#[tauri::command]
+async fn reforged_addon_import(app_handle: tauri::AppHandle, browser: bool, zip_path: String) -> Result<(), String> {
+    let _guard = ADDON_OPERATION.get_or_init(|| Mutex::new(())).try_lock().map_err(|_| "Another addon operation is running.")?;
+    let manifest = load_reforged_manifest().await?;
+    let protected = protected_addon_folders(&manifest);
+    let root = addon_root(&app_handle, browser)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = File::open(&zip_path).map_err(|e| e.to_string())?;
+        if source.metadata().map_err(|e| e.to_string())?.len() > 20 * 1024 * 1024 {
+            return Err("ZIP exceeds 20 MiB.".into());
+        }
+        let mut zip = zip::ZipArchive::new(source).map_err(|e| e.to_string())?;
+        if zip.len() == 0 || zip.len() > 2000 { return Err("Invalid ZIP entry count.".into()); }
+        let stage = root.join(format!(".pal-stage-{}", generate_uuid_v4()));
+        fs::create_dir(&stage).map_err(|e| e.to_string())?;
+        let result: Result<(), String> = (|| {
+            let mut folder: Option<String> = None;
+            let mut seen = HashSet::new();
+            let mut total = 0_u64;
+            let mut toc = false;
+            for i in 0..zip.len() {
+                let mut file = zip.by_index(i).map_err(|e| e.to_string())?;
+                let name = file.name().trim_end_matches('/').to_string();
+                let parts: Vec<&str> = name.split('/').collect();
+                if parts.is_empty() || parts.len() > 10 || name.len() > 240 || !addon_folder_valid(parts[0])
+                    || parts.iter().any(|p| !addon_component_valid(p)) || file.enclosed_name().is_none() {
+                    return Err("Unsafe ZIP path.".into());
+                }
+                if file.unix_mode().is_some_and(|m| !matches!(m & 0o170000, 0 | 0o100000 | 0o040000)) {
+                    return Err("ZIP links or special files are not supported.".into());
+                }
+                if folder.as_deref().is_some_and(|f| f != parts[0]) {
+                    return Err("ZIP must contain exactly one addon folder.".into());
+                }
+                folder.get_or_insert_with(|| parts[0].to_string());
+                if file.is_dir() { continue; }
+                if !browser_addon_relative(&name) || !seen.insert(name.to_ascii_lowercase()) {
+                    return Err("Unsupported or duplicate ZIP entry.".into());
+                }
+                let size = file.size();
+                total = total.checked_add(size).ok_or("ZIP size overflow.")?;
+                if size > 8 * 1024 * 1024 || total > 64 * 1024 * 1024 { return Err("ZIP expanded size limit exceeded.".into()); }
+                let dest = safe_join(&stage, name.split_once('/').ok_or("Missing addon folder.")?.1)?;
+                fs::create_dir_all(dest.parent().ok_or("Invalid ZIP path.")?).map_err(|e| e.to_string())?;
+                let mut bytes = Vec::new();
+                (&mut file).take(size + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                if bytes.len() as u64 != size { return Err("ZIP entry size mismatch.".into()); }
+                fs::write(dest, bytes).map_err(|e| e.to_string())?;
+                toc |= name == format!("{0}/{0}.toc", parts[0]);
+            }
+            let folder = folder.ok_or("Missing addon folder.")?;
+            if !toc { return Err("ZIP must contain a matching addon TOC.".into()); }
+            if protected.contains(&folder.to_ascii_lowercase()) || folder.to_ascii_lowercase().starts_with("blizzard_") {
+                return Err("Game-managed addon folders cannot be imported.".into());
+            }
+            for entry in fs::read_dir(&root).map_err(|e| e.to_string())? {
+                if entry.map_err(|e| e.to_string())?.file_name().to_string_lossy().eq_ignore_ascii_case(&folder) {
+                    return Err("An addon already uses this folder. Remove or back it up before importing.".into());
+                }
+            }
+            let receipt = InstalledAddon { folder:folder.clone(), name:folder.clone(), version:None,
+                release_id:None, managed:true, required:false };
+            fs::write(stage.join(ADDON_RECEIPT), serde_json::to_vec(&receipt).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            fs::rename(&stage, root.join(folder)).map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if result.is_err() { let _ = fs::remove_dir_all(stage); }
+        result
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reforged_addon_update_all(app_handle: tauri::AppHandle, browser: bool) -> Result<usize, String> {
+    let catalog = fetch_addon_catalog(&addon_http_client()?).await?;
+    let installed = reforged_addon_list(app_handle.clone(), browser).await?;
+    let mut updated = 0;
+    for item in installed {
+        if !item.managed || item.required || item.release_id.is_none() { continue; }
+        if let Some(release) = catalog.addons.iter().find(|r| r.folder == item.folder
+            && (if browser { r.browser } else { r.windows }) && r.category != "required"
+            && Some(r.id) != item.release_id) {
+            reforged_addon_install(app_handle.clone(), browser, release.id).await?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
 #[tauri::command]
 fn reforged_platform() -> &'static str {
     std::env::consts::OS
@@ -4595,6 +4684,8 @@ pub fn run() {
             reforged_addon_remove,
             reforged_browser_addon_manifest,
             reforged_browser_addon_read,
+            reforged_addon_import,
+            reforged_addon_update_all,
             reforged_platform,
             reforged_browser_status,
             reforged_browser_download,

@@ -38,6 +38,8 @@ fn main() {
         "reforged_addon_remove",
         "reforged_browser_addon_manifest",
         "reforged_browser_addon_read",
+        "reforged_addon_import",
+        "reforged_addon_update_all",
         "reforged_platform",
         "reforged_browser_status",
         "reforged_browser_download",
