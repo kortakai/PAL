@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { normalizeCommunityAnnouncements } from './community-news';
 import type {
   AuthSession,
   DominionAccess,
@@ -11,13 +12,11 @@ import type {
   LauncherGameStatus,
   LauncherHome,
   LauncherNewsItem,
-  LauncherNewsSource,
   KalismorCharacter,
   KalismorLoginToken,
   LocalMinecraftProfile,
   LocalReforgedAccount,
   ModpackCheckResult,
-  NewsFeedId,
   ReforgedManifestUpdate,
   ReforgedLaunchPreparation,
   ReforgedCharacter,
@@ -41,7 +40,6 @@ const REFORGED_PASSWORD_URL = `${REFORGED_PROFILE_URL}/password`;
 const DOMINION_ACCESS_URL = `${PLAY_AETHRO_API_BASE}/account/games/dominion/beta-access`;
 const DOMINION_LAUNCH_URL = `${PLAY_AETHRO_API_BASE}/account/games/dominion/launch`;
 const DOMINION_HEALTH_URL = 'https://dominion.playaethro.online/api/health';
-const PLAY_AETHRO_NEWS_URL = 'https://playaethro.online/news';
 const PLAY_AETHRO_FORUM_ANNOUNCEMENTS_RSS_URL = 'https://playaethro.online/forums/announcements.rss';
 
 const GAME_SERVER_STATUS_TARGETS = [
@@ -62,29 +60,6 @@ const OAUTH_CONFIG = {
   discordGuildsUrl: 'https://aethro.net/api/account/discord-guilds/',
   logoutUrl: 'https://aethro.net/oauth/logout/'
 };
-
-const RSS_FEEDS: Array<{ id: NewsFeedId; name: string; url: string }> = [
-  {
-    id: 'play-aethro-launcher',
-    name: 'Play Aethro Launcher',
-    url: 'https://playaethro.online/news/play-aethro-launcher.rss'
-  },
-  {
-    id: 'aethro-online',
-    name: 'Aethro Online',
-    url: 'https://playaethro.online/news/aethro-online.rss'
-  },
-  {
-    id: 'aethro-reforged',
-    name: 'Aethro: Reforged',
-    url: 'https://playaethro.online/news/aethro-reforged.rss'
-  },
-  {
-    id: 'shadows-of-aethro',
-    name: 'Shadows of Aethro',
-    url: 'https://playaethro.online/news/shadows-of-aethro.rss'
-  }
-];
 
 type ApiRequestOptions = {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -829,125 +804,19 @@ function stripHtml(input: string): string {
   return doc.body.textContent?.replace(/\s+/g, ' ').trim() ?? '';
 }
 
-function parseRss(
-  xml: string,
-  feedId: NewsFeedId,
-  feedName: string,
-  source: LauncherNewsSource = 'official'
-): LauncherNewsItem[] {
-  const doc = new DOMParser().parseFromString(xml, 'application/xml');
-  const parserError = doc.querySelector('parsererror');
-
-  if (parserError) {
-    throw new Error(`Unable to parse ${feedName} RSS feed.`);
-  }
-
-  return [...doc.querySelectorAll('item')].slice(0, 8).map((item, index) => {
-    const title = textFromElement(item, 'title') || 'Untitled';
-    const url = textFromElement(item, 'link') || 'https://playaethro.online';
-    const publishedAtRaw = textFromElement(item, 'pubDate');
-    const category = textFromElement(item, 'category');
-    const description = textFromElement(item, 'description');
-    const summary = stripHtml(description).slice(0, 220);
-    const publishedAt = publishedAtRaw ? new Date(publishedAtRaw).toISOString() : new Date().toISOString();
-
-    return {
-      id: `${feedId}-${publishedAt}-${index}`,
-      feedId: source === 'forum' ? feedIdFromNewsCategory(category) ?? feedId : feedId,
-      feedName,
-      title,
-      summary: summary || 'Open the article for details.',
-      publishedAt,
-      url
-      ,source
-    };
-  });
-}
-
-function absolutePlayAethroUrl(url: string): string {
-  return new URL(url, 'https://playaethro.online').toString();
-}
-
-function feedIdFromNewsCategory(category: string): NewsFeedId | null {
-  const normalized = category.toLowerCase();
-  if (normalized.includes('reforged')) return 'aethro-reforged';
-  if (normalized.includes('launcher')) return 'play-aethro-launcher';
-  if (normalized.includes('aethro online') || normalized.includes('kalismor')) return 'aethro-online';
-  if (normalized.includes('shadows')) return 'shadows-of-aethro';
-  return null;
-}
-
-function feedNameFromId(feedId: NewsFeedId): string {
-  return RSS_FEEDS.find((feed) => feed.id === feedId)?.name ?? 'Play Aethro';
-}
-
-function parseNewsIndex(html: string): LauncherNewsItem[] {
-  const doc = new DOMParser().parseFromString(html, 'text/html');
-
-  return [...doc.querySelectorAll('.news-card')].flatMap((card, index) => {
-    const category = card.querySelector('.news-card-meta span')?.textContent?.trim() ?? '';
-    const feedId = feedIdFromNewsCategory(category);
-    if (!feedId) return [];
-
-    const titleElement = card.querySelector('h2 a');
-    const title = titleElement?.textContent?.trim() || 'Untitled';
-    const href = titleElement?.getAttribute('href') || PLAY_AETHRO_NEWS_URL;
-    const publishedAtRaw = card.querySelector('time')?.getAttribute('datetime');
-    const publishedAt = publishedAtRaw ? new Date(publishedAtRaw).toISOString() : new Date().toISOString();
-    const summary = stripHtml(card.querySelector('.news-card-copy p')?.innerHTML ?? '').slice(0, 220);
-
-    return [{
-      id: `${feedId}-news-index-${publishedAt}-${index}`,
-      feedId,
-      feedName: feedNameFromId(feedId),
-      title,
-      summary: summary || 'Open the article for details.',
-      publishedAt,
-      url: absolutePlayAethroUrl(href)
-      ,source: 'official'
-    }];
-  });
-}
-
-function parseForumAnnouncements(xml: string): LauncherNewsItem[] {
-  // This endpoint is deliberately separate from editorial RSS. Forum posts retain
-  // their origin so players can distinguish a staff announcement from site news.
-  return parseRss(xml, 'play-aethro-launcher', 'Community Forums', 'forum').map((item) => ({
-    ...item,
-    feedName: 'Community Forums'
-  }));
-}
-
 export async function getLauncherNews(): Promise<LauncherNewsItem[]> {
-  const sources = [
-    ...RSS_FEEDS.map((feed) => async () => {
-      console.info(`Loading ${feed.name} RSS`, feed.url);
-      return parseRss(await fetchText(feed.url), feed.id, feed.name);
-    }),
-    async () => parseForumAnnouncements(await fetchText(PLAY_AETHRO_FORUM_ANNOUNCEMENTS_RSS_URL)),
-    async () => parseNewsIndex(await fetchText(PLAY_AETHRO_NEWS_URL))
-  ];
-
-  const settled = await Promise.allSettled(
-    sources.map((load) => load())
-  );
-
-  const news = settled.flatMap((result, index) => {
-    if (result.status === 'fulfilled') return result.value;
-
-    console.warn('Aethro news source failed.', result.reason);
-    return [];
-  });
-
-  const seen = new Set<string>();
-  return news
-    .filter((item) => {
-      const key = `${item.url}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
+  const xml = await fetchText(PLAY_AETHRO_FORUM_ANNOUNCEMENTS_RSS_URL);
+  const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  if (doc.querySelector('parsererror') || !doc.querySelector('rss > channel')) {
+    throw new Error('Unable to read Aethro Community announcements.');
+  }
+  return normalizeCommunityAnnouncements([...doc.querySelectorAll('rss > channel > item')].map(item => ({
+    title: textFromElement(item, 'title'),
+    url: textFromElement(item, 'link'),
+    summary: stripHtml(textFromElement(item, 'description')),
+    publishedAt: textFromElement(item, 'pubDate'),
+    categories: [...item.querySelectorAll('category')].map(category => category.textContent?.trim() ?? '')
+  })));
 }
 
 export async function getLauncherHome(session: AuthSession): Promise<LauncherHome> {

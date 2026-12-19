@@ -13,6 +13,7 @@ import ShoppingBag from 'lucide-react/dist/esm/icons/shopping-bag.js';
 import X from 'lucide-react/dist/esm/icons/x.js';
 import type { LauncherGame, LauncherNewsItem } from '../lib/types';
 import './game-hub.css';
+import { COMMUNITY_ANNOUNCEMENTS_URL } from '../lib/community-news';
 
 export type HubTab = 'games' | 'library' | 'downloads' | 'settings' | 'news' | 'addons';
 type Props = {
@@ -124,7 +125,7 @@ export function GameHub({ game, player, avatarUrl, news, initialTab, reforgedMac
             {addons && <section role="tabpanel" id="hub-panel-addons" aria-labelledby="hub-tab-addons" hidden={tab !== 'addons'} className="hub-panel">{tab === 'addons' && addons}</section>}
             <section role="tabpanel" id="hub-panel-downloads" aria-labelledby="hub-tab-downloads" hidden={tab !== 'downloads'} className="hub-panel hub-downloads"><div className="hub-panel-heading"><h2>Downloads</h2></div>{downloads ?? <p>No game downloads are required right now.</p>}</section>
             <section role="tabpanel" id="hub-panel-settings" aria-labelledby="hub-tab-settings" hidden={tab !== 'settings'} className="hub-settings"><div className="hub-panel-heading"><h2>{game.id === 'reforged' ? 'Client settings' : 'Game settings'}</h2><button className="hub-details-toggle" aria-pressed={showDetails} onClick={onDetails}>{showDetails ? 'Hide file details' : 'Show file details'}</button></div>{children}</section>
-            <section role="tabpanel" id="hub-panel-news" aria-label={`${game.title} updates`} hidden={tab !== 'news'} className="hub-panel hub-news"><h2>{game.title} updates</h2>{newsList(30)}</section>
+            <section role="tabpanel" id="hub-panel-news" aria-label={`${game.title} updates`} hidden={tab !== 'news'} className="hub-panel hub-news"><div className="hub-panel-heading"><h2>{game.title} updates</h2><button onClick={() => void openExternal(COMMUNITY_ANNOUNCEMENTS_URL)}>All announcements ↗</button></div>{newsList(30)}</section>
           </div>
           </div>
           {staffAccess && staffPanel && staffOpen && <aside className="hub-staff-rail" aria-label={`${game.title} staff controls`}><button className="hub-staff-close" aria-label="Close staff controls" title="Close staff controls" onClick={() => setStaffOpen(false)}><X size={17} /></button>{staffPanel}</aside>}

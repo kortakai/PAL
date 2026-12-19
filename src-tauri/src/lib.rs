@@ -3619,11 +3619,7 @@ async fn open_reforged_client(
 #[tauri::command]
 async fn fetch_text(url: String) -> Result<String, String> {
     let allowed = [
-        "https://playaethro.online/news/aethro-online.rss",
-        "https://playaethro.online/news/aethro-reforged.rss",
-        "https://playaethro.online/news/shadows-of-aethro.rss",
-        "https://playaethro.online/news/play-aethro-launcher.rss",
-        "https://playaethro.online/news",
+        "https://playaethro.online/forums/announcements.rss",
         "https://dominion.playaethro.online/api/health",
     ];
 

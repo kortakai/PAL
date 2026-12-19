@@ -22,18 +22,19 @@ export type LoginResponse = {
   user: UserProfile;
 };
 
-export type NewsFeedId = 'play-aethro-launcher' | 'aethro-online' | 'aethro-reforged' | 'shadows-of-aethro';
+export type NewsFeedId = 'play-aethro-launcher' | 'aethro-online' | 'aethro-reforged' | 'shadows-of-aethro' | 'dominion';
 export type LauncherNewsSource = 'official' | 'forum';
 
 export type LauncherNewsItem = {
   id: string;
   feedId: NewsFeedId;
+  feedIds?: NewsFeedId[];
   feedName: string;
   title: string;
   summary: string;
   publishedAt: string;
   url: string;
-  /** Forum announcements and editorial news render together, but stay visibly attributed. */
+  /** Origin of the announcement. */
   source?: LauncherNewsSource;
 };
 

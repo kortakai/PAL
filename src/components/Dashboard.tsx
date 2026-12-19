@@ -1,4 +1,5 @@
 import { GameHub, type HubTab } from './GameHub';
+import { COMMUNITY_ANNOUNCEMENTS_URL, matchesNewsFeed } from '../lib/community-news';
 import { invoke } from '@tauri-apps/api/core';
 import { ReforgedAddons } from './ReforgedAddons';
 import HomeIcon from 'lucide-react/dist/esm/icons/home.js';
@@ -102,6 +103,7 @@ const PLAY_AETHRO_ACCOUNT_REFORGED_URL = 'https://playaethro.online/account#game
 const MUSIC_PREFERENCES_KEY = 'aethro.launcher.music.v1';
 
 function formatDate(iso: string) {
+  if (!iso || !Number.isFinite(Date.parse(iso))) return 'Date unavailable';
   return new Intl.DateTimeFormat(undefined, {
     month: 'short',
     day: 'numeric',
@@ -584,7 +586,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
   }, []);
 
   const shadowsNews = useMemo(() => news.filter((item) => item.feedId === 'shadows-of-aethro'), [news]);
-  const aethroOnlineNews = useMemo(() => news.filter((item) => item.feedId === 'aethro-online'), [news]);
+  const aethroOnlineNews = useMemo(() => news.filter((item) => matchesNewsFeed(item, 'aethro-online')), [news]);
   const selectedKalismorCharacter = useMemo(
     () => kalismorCharacters.find((character) => character.id === selectedKalismorCharacterId) ?? null,
     [kalismorCharacters, selectedKalismorCharacterId]
@@ -601,11 +603,10 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
 
     try {
       const freshNews = await getLauncherNews();
-      const freshShadowsCount = freshNews.filter((item) => item.feedId === 'shadows-of-aethro').length;
 
       setNews(freshNews);
       setNewsRefreshState('idle');
-      setNewsRefreshMessage(`News refreshed. ${freshShadowsCount} Shadows article${freshShadowsCount === 1 ? '' : 's'} loaded.`);
+      setNewsRefreshMessage(`News refreshed. ${freshNews.length} announcement${freshNews.length === 1 ? '' : 's'} loaded.`);
     } catch (err) {
       console.warn('News refresh failed.', err);
       setNewsRefreshState('failed');
@@ -1628,7 +1629,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
     const reforgedStaffPanel = <div className="staff-rail-content">
       <div className="staff-rail-heading"><WrenchIcon size={18} /><h2>STAFF CONTROLS · REFORGED</h2></div>
       <section className="staff-rail-section"><label className="staff-rail-label" htmlFor="staff-player-query">ACCOUNT / PLAYER SEARCH</label><div className="staff-search-row"><SearchIcon size={18} /><input id="staff-player-query" value={staffSearchQuery} onChange={event => setStaffSearchQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void searchReforgedStaffPlayer(); }} placeholder="Find player" /><button aria-label="Search Reforged players" onClick={() => void searchReforgedStaffPlayer()} disabled={staffSearching}><SearchIcon size={16} /></button></div>{staffPlayers.length > 0 && <div className="staff-player-results">{staffPlayers.map(player => <button key={player.id} aria-pressed={staffPlayer?.id === player.id} onClick={() => setStaffPlayer(player)}><UserRoundIcon size={15} /><span>{player.name}<small>Level {player.level}</small></span></button>)}</div>}{staffPlayer && <p className="staff-selected-player">Selected: <strong>{staffPlayer.name}</strong></p>}</section>
-      <section className="staff-rail-section"><span className="staff-rail-label">REALM OPERATIONS</span>{reforgedStaff?.actions?.broadcast && <form className="staff-broadcast-form" onSubmit={event => { event.preventDefault(); void submitReforgedStaffAction({ action: 'broadcast', message: staffBroadcast.trim() }); }}><label htmlFor="staff-broadcast-message">Broadcast to online players</label><textarea id="staff-broadcast-message" maxLength={400} value={staffBroadcast} onChange={event => setStaffBroadcast(event.target.value)} placeholder="Write a server announcement" /><button className="staff-primary-action" disabled={staffBusy || staffBroadcast.trim().length < 3}><MegaphoneIcon size={16} />{staffBusy ? 'Sending…' : 'Broadcast'}</button></form>}<div className="staff-maintenance-note"><strong>Maintenance updates</strong><span>Post a forum update; it will appear in the launcher’s RSS feed.</span><button onClick={() => void openExternal('https://playaethro.online/forums')}>Open forums <ArrowUpRight size={13} /></button></div></section>
+      <section className="staff-rail-section"><span className="staff-rail-label">REALM OPERATIONS</span>{reforgedStaff?.actions?.broadcast && <form className="staff-broadcast-form" onSubmit={event => { event.preventDefault(); void submitReforgedStaffAction({ action: 'broadcast', message: staffBroadcast.trim() }); }}><label htmlFor="staff-broadcast-message">Broadcast to online players</label><textarea id="staff-broadcast-message" maxLength={400} value={staffBroadcast} onChange={event => setStaffBroadcast(event.target.value)} placeholder="Write a server announcement" /><button className="staff-primary-action" disabled={staffBusy || staffBroadcast.trim().length < 3}><MegaphoneIcon size={16} />{staffBusy ? 'Sending…' : 'Broadcast'}</button></form>}<div className="staff-maintenance-note"><strong>Maintenance updates</strong><span>Post an announcement on Aethro Community to share it with launcher players.</span><button onClick={() => void openExternal(COMMUNITY_ANNOUNCEMENTS_URL)}>Open announcements <ArrowUpRight size={13} /></button></div></section>
       <section className="staff-rail-section"><span className="staff-rail-label">PLAYER ACTIONS</span>{(reforgedStaff?.actions?.kick || reforgedStaff?.actions?.mute) ? <><label htmlFor="staff-action-reason">Reason</label><input id="staff-action-reason" className="staff-reason-input" value={staffReason} onChange={event => setStaffReason(event.target.value)} maxLength={200} placeholder="Required for player actions" />{reforgedStaff.actions.kick && <button className="staff-danger-action" disabled={!staffPlayer || staffBusy || staffReason.trim().length < 3} onClick={() => staffPlayer && void submitReforgedStaffAction({ action: 'kick', character_id: staffPlayer.id, reason: staffReason.trim() })}><UserRoundIcon size={16} />Kick</button>}{reforgedStaff.actions.mute && <div className="staff-mute-row"><input aria-label="Mute duration in minutes" type="number" min="1" max="10080" value={staffMuteMinutes} onChange={event => setStaffMuteMinutes(event.target.value)} /><button disabled={!staffPlayer || staffBusy || staffReason.trim().length < 3 || Number(staffMuteMinutes) < 1 || Number(staffMuteMinutes) > 10080} onClick={() => staffPlayer && void submitReforgedStaffAction({ action: 'mute', character_id: staffPlayer.id, minutes: Number(staffMuteMinutes), reason: staffReason.trim() })}><VolumeXIcon size={15} />Mute</button></div>}</> : <p className="staff-permission-note">Your account has view access only for this game.</p>}</section>
       {(staffError || staffNotice) && <p className={`staff-feedback${staffError ? ' is-error' : ''}`} role="status">{staffError || staffNotice}</p>}
       <section className="staff-rail-section staff-audit-section"><span className="staff-rail-label">RECENT AUDITED ACTIONS</span>{staffAudit.length ? staffAudit.map((entry, index) => <article className="staff-audit-item" key={`${entry.created_at}-${index}`}><span className={`staff-audit-icon${entry.result === 'failed' ? ' is-failed' : ''}`}>{entry.result === 'failed' ? '!' : '✓'}</span><div><strong>{entry.action}{entry.target ? ` · ${entry.target}` : ''}</strong><small>{entry.message}</small><time>{new Date(entry.created_at).toLocaleString()}</time></div></article>) : <p className="staff-permission-note">No recent staff actions.</p>}</section>
@@ -1636,7 +1637,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
     </div>;
 
     return (
-      <GameHub key="reforged" game={activeGame!} player={home.user.displayName} avatarUrl={home.user.avatarUrl} news={news.filter(item => item.feedId === 'aethro-reforged')} initialTab={homeHubTab} staffAccess={gameStaffAccess('aethro-reforged')} staffPanel={reforgedStaffPanel} onOpenStaff={() => document.getElementById('staff-player-query')?.focus()}
+      <GameHub key="reforged" game={activeGame!} player={home.user.displayName} avatarUrl={home.user.avatarUrl} news={news.filter(item => matchesNewsFeed(item, 'aethro-reforged'))} initialTab={homeHubTab} staffAccess={gameStaffAccess('aethro-reforged')} staffPanel={reforgedStaffPanel} onOpenStaff={() => document.getElementById('staff-player-query')?.focus()}
         onHome={returnToLauncherHome} addons={<ReforgedAddons browser={browserMode} openExternal={openExternal} />} library={renderGameLibrary()} openExternal={openExternal} showDetails={showDetails} onDetails={() => setShowDetails(value => !value)}
         primary={{ label: browserMode ? launchingReforged ? 'Opening…' : 'Play in Browser' : !hasReforgedDestination ? 'Choose install folder' : hasReforgedUpdate ? reforgedPrimaryLabel : !hasReforgedClient ? 'Install Reforged' : reforgedPrimaryLabel,
           disabled: launchingReforged || reforgedPlatform === null || (!browserMode && (repairingReforgedFiles || checkingReforgedFiles || checkingReforgedManifest || choosingReforgedFolder)),
@@ -1664,7 +1665,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
         music={renderHubMusic()} notice={<>{renderLauncherUpdateNotice()}{reforgedError && <p className="error">{reforgedError}</p>}</>} dialog={browserMode ? null : reforgedPasswordDialog}
         overview={(navigate) => <div className="blade-reforged">
           {clientSelector}
-          <section className="blade-reforged-news"><div className="blade-card-heading"><h2>Reforged news</h2><button onClick={() => navigate('news')}>All updates →</button></div>{news.filter(item => item.feedId === 'aethro-reforged').slice(0, 3).map(item => <button className="blade-reforged-news-item" key={item.id} onClick={() => void openExternal(item.url)}><span><small>{item.source === 'forum' ? 'Community forums' : item.feedName} · {formatDate(item.publishedAt)}</small><strong>{item.title}</strong><em>{item.summary}</em></span><ArrowUpRight size={15} /></button>)}{!news.some(item => item.feedId === 'aethro-reforged') && <p>Aethro: Reforged announcements will appear here.</p>}</section>
+          <section className="blade-reforged-news"><div className="blade-card-heading"><h2>Reforged news</h2><button onClick={() => navigate('news')}>All updates →</button></div>{news.filter(item => matchesNewsFeed(item, 'aethro-reforged')).slice(0, 3).map(item => <button className="blade-reforged-news-item" key={item.id} onClick={() => void openExternal(item.url)}><span><small>{item.source === 'forum' ? 'Community forums' : item.feedName} · {formatDate(item.publishedAt)}</small><strong>{item.title}</strong><em>{item.summary}</em></span><ArrowUpRight size={15} /></button>)}{!news.some(item => matchesNewsFeed(item, 'aethro-reforged')) && <p>Aethro: Reforged announcements will appear here.</p>}</section>
           {!browserMode && <section className="blade-runtime-card"><div className="blade-card-heading"><h2>Windows client</h2><button onClick={() => navigate('settings')}>Client settings →</button></div><div className="blade-progress-track"><span style={{width: `${progressPercent}%`}} /></div><p>{reforgedProgress?.message || (reforgedClientReady ? 'Files verified' : progressDetail)}</p><button onClick={() => navigate('downloads')}>View downloads →</button></section>}
           {browserMode && <section className="blade-runtime-card"><div className="blade-card-heading"><h2>Integrated browser</h2></div><p>Use your Aethro account to open Reforged inside PAL.</p><div className="patch-actions">
             <div className="blade-runtime-card"><h3>Quick Play</h3><p>Start now. Needed game data is streamed and cached on your drive.</p><button onClick={() => void launchReforgedBrowser()} disabled={launchingReforged || browserStorageBusy}>Play now</button></div>
@@ -1777,7 +1778,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
         : dominionAccess ? 'Access not granted yet' : 'Access check unavailable';
 
     return (
-      <GameHub key="dominion" game={activeGame!} player={home.user.displayName} avatarUrl={home.user.avatarUrl} news={[]} staffAccess={gameStaffAccess('dominion')} staffPanel={renderLinkedStaffPanel('dominion', 'DOMINION', 'Manage beta access and review the Dominion staff queue.')} onOpenStaff={() => document.querySelector<HTMLButtonElement>('.hub-staff-rail button')?.focus()}
+      <GameHub key="dominion" game={activeGame!} player={home.user.displayName} avatarUrl={home.user.avatarUrl} news={news.filter(item => matchesNewsFeed(item, 'dominion'))} staffAccess={gameStaffAccess('dominion')} staffPanel={renderLinkedStaffPanel('dominion', 'DOMINION', 'Manage beta access and review the Dominion staff queue.')} onOpenStaff={() => document.querySelector<HTMLButtonElement>('.hub-staff-rail button')?.focus()}
         onHome={returnToLauncherHome} library={renderGameLibrary()} downloads={<div className="hub-download-empty"><strong>Dominion runs in its own game window.</strong><p>There are no Dominion client files to download or update in this launcher.</p></div>} openExternal={openExternal} showDetails={showDetails} onDetails={() => setShowDetails(value => !value)}
         primary={{ label: dominionLaunching ? 'Opening Dominion…' : canPlayDominion ? 'Play Dominion' : dominionAccessLoading ? 'Checking access…' : 'Dominion access required',
           disabled: dominionLaunching || dominionAccessLoading || !canPlayDominion,
@@ -2233,7 +2234,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
         </section>
 
           <section className="launcher-news-section">
-          <div className="launcher-news-heading"><h2>From Aethro</h2><button onClick={() => openHomeHubTab('news')}>View all <ArrowUpRight size={13} /></button></div>
+          <div className="launcher-news-heading"><h2>From Aethro</h2><button onClick={() => void openExternal(COMMUNITY_ANNOUNCEMENTS_URL)}>View all <ArrowUpRight size={13} /></button></div>
           {homeNews.length ? (
             <div className="launcher-news-grid">
               {homeNews.map((item) => (
@@ -2243,7 +2244,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
                 </button>
               ))}
             </div>
-          ) : <p className="launcher-news-empty">Aethro announcements will appear here when they’re available.</p>}
+          ) : <p className="launcher-news-empty">No announcements loaded. <button onClick={() => void openExternal(COMMUNITY_ANNOUNCEMENTS_URL)}>Visit Aethro Community ↗</button></p>}
         </section>
       </div>
     </main>
