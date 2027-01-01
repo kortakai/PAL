@@ -2,6 +2,7 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=src/lib.rs");
+    println!("cargo:rerun-if-changed=src/discord_presence.rs");
     println!("cargo:rerun-if-changed=../manifests/shadows-stable.json");
     println!("cargo:rerun-if-changed=../manifests/reforged-client.json");
 
@@ -63,6 +64,9 @@ fn main() {
         "mud_terminal_connect",
         "mud_terminal_send",
         "mud_terminal_disconnect",
+        "discord_presence_enabled",
+        "set_discord_presence_enabled",
+        "set_kalismor_presence",
         "check_game_server_status",
         "open_minecraft_launcher",
         "open_reforged_client",

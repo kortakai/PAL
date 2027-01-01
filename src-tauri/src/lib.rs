@@ -14,6 +14,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{Emitter, Manager};
+mod discord_presence {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/discord_presence.rs"));
+}
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream as TokioTcpStream,
@@ -3601,10 +3604,11 @@ async fn open_reforged_client(
         disable_reforged_d3d9_dll(&install_dir)?;
         let mut command = Command::new(&executable_path);
         configure_reforged_sso(&mut command, handoff.as_deref());
-        command.current_dir(&install_dir)
+        let child = command.current_dir(&install_dir)
             .args(launch_args)
             .spawn()
             .map_err(|e| format!("Unable to open {}: {e}", executable_path.display()))?;
+        app_handle.state::<discord_presence::PresenceState>().track_reforged(child);
 
         return Ok("Aethro: Reforged opened.".to_string());
     }
@@ -4022,6 +4026,7 @@ async fn mud_terminal_connect(
 
     let write_session_id = session_id.clone();
     let write_app_handle = app_handle.clone();
+    let sessions_for_writer = state.sessions.clone();
     let login_line = format!("AUTH_TOKEN {}\r\n", request.token.trim());
     tokio::spawn(async move {
         if let Some(character_name) = request.character_name.as_deref() {
@@ -4042,6 +4047,7 @@ async fn mud_terminal_connect(
                     data: format!("Unable to send Kalismor login token: {error}\r\n"),
                 },
             );
+            sessions_for_writer.lock().await.remove(&write_session_id);
             return;
         }
 
@@ -4057,6 +4063,7 @@ async fn mud_terminal_connect(
                 break;
             }
         }
+        sessions_for_writer.lock().await.remove(&write_session_id);
     });
 
     Ok(MudTerminalConnectResponse { session_id })
@@ -5074,6 +5081,11 @@ fn reforged_platform() -> &'static str {
 pub fn run() {
     tauri::Builder::default()
         .manage(MudTerminalState::default())
+        .manage(discord_presence::PresenceState::default())
+        .setup(|app| {
+            discord_presence::start(app.handle().clone());
+            Ok(())
+        })
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_deep_link::init())
@@ -5118,6 +5130,9 @@ pub fn run() {
             mud_terminal_connect,
             mud_terminal_send,
             mud_terminal_disconnect,
+            discord_presence::discord_presence_enabled,
+            discord_presence::set_discord_presence_enabled,
+            discord_presence::set_kalismor_presence,
             check_game_server_status,
             open_minecraft_launcher,
             open_reforged_client,

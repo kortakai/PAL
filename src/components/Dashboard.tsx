@@ -198,6 +198,28 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
   const [musicVolume, setMusicVolume] = useState<number>(() => {
     try { return JSON.parse(localStorage.getItem(MUSIC_PREFERENCES_KEY) ?? '{}').volume ?? 42; } catch { return 42; }
   });
+  const [discordPresence, setDiscordPresence] = useState<boolean | null>(null);
+  const [discordPresenceError, setDiscordPresenceError] = useState('');
+  const [discordPresenceSaving, setDiscordPresenceSaving] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    invoke<boolean>('discord_presence_enabled')
+      .then(value => { if (!cancelled) setDiscordPresence(value); })
+      .catch(() => { if (!cancelled) setDiscordPresenceError('Discord activity settings are unavailable.'); });
+    return () => { cancelled = true; };
+  }, []);
+  async function updateDiscordPresence(enabled: boolean) {
+    setDiscordPresenceSaving(true);
+    setDiscordPresenceError('');
+    try {
+      await invoke('set_discord_presence_enabled', { enabled });
+      setDiscordPresence(enabled);
+    } catch {
+      setDiscordPresenceError('Unable to save Discord activity settings.');
+    } finally {
+      setDiscordPresenceSaving(false);
+    }
+  }
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
   const [autostartLoading, setAutostartLoading] = useState(true);
   const [autostartError, setAutostartError] = useState('');
@@ -908,6 +930,11 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
     let disposed = false;
     let mudSessionId: string | null = null;
     let unlistenMudOutput: (() => void) | undefined;
+    const presenceSession = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+    const setWebsocketPresence = (active: boolean) => {
+      if (active && disposed) return;
+      void invoke('set_kalismor_presence', { sessionId: presenceSession, active }).catch(() => {});
+    };
 
     const terminal = new Terminal({
       cursorBlink: true,
@@ -938,15 +965,18 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
       socket.addEventListener('open', () => {
         socket.send(JSON.stringify({ token: kalismorLoginToken.token }));
         terminal.writeln('Login token sent.');
+        setWebsocketPresence(true);
       });
       socket.addEventListener('message', (event) => {
         terminal.write(typeof event.data === 'string' ? event.data : String(event.data));
       });
       socket.addEventListener('close', () => {
+        setWebsocketPresence(false);
         terminal.writeln('');
         terminal.writeln('Connection closed.');
       });
       socket.addEventListener('error', () => {
+        setWebsocketPresence(false);
         terminal.writeln('');
         terminal.writeln('Connection error.');
       });
@@ -1002,6 +1032,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
 
     return () => {
       disposed = true;
+      setWebsocketPresence(false);
       window.removeEventListener('resize', resizeTerminal);
       unlistenMudOutput?.();
       if (mudSessionId) void disconnectMudTerminal(mudSessionId);
@@ -1548,6 +1579,8 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
           <article className="launcher-setting-row"><div><strong>Open when I sign in</strong><p>Start Play Aethro when you log in to your computer.</p></div><label className="launcher-toggle"><input type="checkbox" checked={launchAtLogin} disabled={autostartLoading} onChange={event => void updateLaunchAtLogin(event.target.checked)} /><span /></label></article>
           <article className="launcher-setting-row"><div><strong>Launcher music</strong><p>Play the launcher soundtrack while you browse.</p></div><label className="launcher-toggle"><input type="checkbox" checked={musicEnabled} onChange={event => setMusicEnabled(event.target.checked)} /><span /></label></article>
           <article className="launcher-setting-row launcher-volume-row"><div><strong>Music volume</strong><p>Current volume: {musicVolume}%</p></div><input type="range" min="0" max="100" value={musicVolume} onChange={event => setMusicVolume(Number(event.target.value))} aria-label="Launcher music volume" /></article>
+          <article className="launcher-setting-row"><div><strong>Discord Rich Presence</strong><p>Show which Play Aethro game is open, with artwork and elapsed time. No character or account details are shared.</p></div><label className="launcher-toggle"><input type="checkbox" aria-label="Discord Rich Presence" checked={discordPresence ?? false} disabled={discordPresence === null || discordPresenceSaving} onChange={event => void updateDiscordPresence(event.target.checked)} /><span /></label></article>
+          {discordPresenceError && <p className="error" role="status">{discordPresenceError}</p>}
           {autostartError && <p className="error" role="status">{autostartError}</p>}
           <button className="launcher-settings-back" onClick={returnToLauncherHome}>Back to Home</button>
         </section>
