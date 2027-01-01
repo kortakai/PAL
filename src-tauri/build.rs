@@ -67,6 +67,8 @@ fn main() {
         "discord_presence_enabled",
         "set_discord_presence_enabled",
         "set_kalismor_presence",
+        "reforged_presence_active",
+        "set_reforged_presence_details",
         "check_game_server_status",
         "open_minecraft_launcher",
         "open_reforged_client",

@@ -38,6 +38,8 @@
     "allow-discord-presence-enabled",
     "allow-set-discord-presence-enabled",
     "allow-set-kalismor-presence",
+    "allow-reforged-presence-active",
+    "allow-set-reforged-presence-details",
     "allow-check-game-server-status",
     "allow-open-minecraft-launcher",
     "allow-open-reforged-client",

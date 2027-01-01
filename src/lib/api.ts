@@ -536,6 +536,12 @@ export async function getKalismorCharacters(session: AuthSession): Promise<Kalis
   return normalizeKalismorCharacters(response);
 }
 
+export async function getReforgedLivePresence(session: AuthSession): Promise<unknown> {
+  return withTimeout(apiRequestUrl<unknown>(`${REFORGED_PROFILE_URL}?presence=1`, {
+    token: session.accessToken
+  }), REFORGED_TIMEOUT_MS, 'Reforged live presence');
+}
+
 export async function getReforgedProfile(session: AuthSession): Promise<ReforgedProfile> {
   const response = await withTimeout(
     apiRequestUrl<unknown>(REFORGED_PROFILE_URL, {

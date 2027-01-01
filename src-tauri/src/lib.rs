@@ -5133,6 +5133,8 @@ pub fn run() {
             discord_presence::discord_presence_enabled,
             discord_presence::set_discord_presence_enabled,
             discord_presence::set_kalismor_presence,
+            discord_presence::reforged_presence_active,
+            discord_presence::set_reforged_presence_details,
             check_game_server_status,
             open_minecraft_launcher,
             open_reforged_client,

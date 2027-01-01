@@ -127,7 +127,7 @@ export function App() {
   return (
     <>
       {versionBadge}
-      <Dashboard session={session} home={home} onLogout={logout} onSessionUpdated={setSession} />
+      <Dashboard key={home.user.id} session={session} home={home} onLogout={logout} onSessionUpdated={setSession} />
     </>
   );
 }

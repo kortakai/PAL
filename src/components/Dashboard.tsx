@@ -1,6 +1,7 @@
 import { GameHub, type HubTab } from './GameHub';
 import { COMMUNITY_ANNOUNCEMENTS_URL, matchesNewsFeed } from '../lib/community-news';
 import { invoke } from '@tauri-apps/api/core';
+import { formatReforgedPresence, parseSharingPreferences, type SharingPreferences } from '../lib/discord-presence';
 import { ReforgedAddons } from './ReforgedAddons';
 import HomeIcon from 'lucide-react/dist/esm/icons/home.js';
 import Gamepad2 from 'lucide-react/dist/esm/icons/gamepad-2.js';
@@ -39,6 +40,7 @@ import {
   getKalismorCharacters,
   getLauncherNews,
   getReforgedProfile,
+  getReforgedLivePresence,
   getReforgedPlatform,
   getReforgedBrowserStatus,
   downloadReforgedBrowser,
@@ -177,6 +179,14 @@ function worldCardClass(gameId: string) {
   return 'world-card';
 }
 
+// Revisions prevent a previous request or effect cleanup from restoring private/stale data.
+let presenceRevision = Date.now() * 1000;
+function nextPresenceRevision() { return ++presenceRevision; }
+
+function clearLivePresence() {
+  return invoke('set_reforged_presence_details', { revision: nextPresenceRevision(), details: null }).catch(() => {});
+}
+
 export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) {
   const launcherAudioRef = useRef<HTMLAudioElement | null>(null);
   const homeGamesRef = useRef<HTMLElement | null>(null);
@@ -201,6 +211,73 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
   const [discordPresence, setDiscordPresence] = useState<boolean | null>(null);
   const [discordPresenceError, setDiscordPresenceError] = useState('');
   const [discordPresenceSaving, setDiscordPresenceSaving] = useState(false);
+  const sharingKey = 'aethro.discord.reforged.sharing.v1.' + home.user.id;
+  const [sharing, setSharing] = useState<SharingPreferences>(() => parseSharingPreferences(localStorage.getItem(sharingKey)));
+  const [presenceSuspended, setPresenceSuspended] = useState(false);
+
+  function changeSharing(key: keyof SharingPreferences, enabled: boolean) {
+    const next = { ...sharing, [key]: enabled };
+    try {
+      localStorage.setItem(sharingKey, JSON.stringify(next));
+      void clearLivePresence();
+      setSharing(next);
+      setDiscordPresenceError('');
+    } catch {
+      setDiscordPresenceError('Unable to save Discord sharing preferences.');
+    }
+  }
+
+  function handleLogout() {
+    setPresenceSuspended(true);
+    void clearLivePresence();
+    onLogout();
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | undefined;
+    let nextRefresh = 0;
+    let wasActive = false;
+    void clearLivePresence();
+
+    async function poll() {
+      try {
+        const active = await invoke<boolean>('reforged_presence_active');
+        if (cancelled) return;
+        if (!active) {
+          if (wasActive) void clearLivePresence();
+          wasActive = false;
+          nextRefresh = 0;
+          return;
+        }
+        wasActive = true;
+        if (Date.now() < nextRefresh) return;
+        const revision = nextPresenceRevision();
+        nextRefresh = Date.now() + 30_000;
+        try {
+          const raw = await runWithFreshAethroSession(session,
+            refreshed => { if (!cancelled) onSessionUpdated(refreshed); }, getReforgedLivePresence);
+          if (cancelled) return;
+          await invoke('set_reforged_presence_details', {
+            revision, details: formatReforgedPresence(raw, sharing)
+          });
+        } catch {
+          if (!cancelled) await clearLivePresence();
+        }
+      } catch {
+        if (!cancelled) void clearLivePresence();
+      } finally {
+        if (!cancelled) timer = window.setTimeout(() => void poll(), 5000);
+      }
+    }
+
+    if (discordPresence === true && !presenceSuspended && Object.values(sharing).some(Boolean)) void poll();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+      void clearLivePresence();
+    };
+  }, [discordPresence, sharing, session.accessToken, home.user.id, presenceSuspended]);
   useEffect(() => {
     let cancelled = false;
     invoke<boolean>('discord_presence_enabled')
@@ -212,6 +289,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
     setDiscordPresenceSaving(true);
     setDiscordPresenceError('');
     try {
+      if (!enabled) await clearLivePresence();
       await invoke('set_discord_presence_enabled', { enabled });
       setDiscordPresence(enabled);
     } catch {
@@ -1570,7 +1648,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
       </aside>
       <div className="launcher-home-stage">
         <header className="launcher-home-topbar">
-          <div className="launcher-home-links"><button onClick={() => void openExternal(home.links.website)}>Website <ArrowUpRight size={13} /></button><button onClick={() => void openExternal(home.links.discord)}>Discord <ArrowUpRight size={13} /></button><button className="launcher-logout" onClick={onLogout}>Log out</button></div>
+          <div className="launcher-home-links"><button onClick={() => void openExternal(home.links.website)}>Website <ArrowUpRight size={13} /></button><button onClick={() => void openExternal(home.links.discord)}>Discord <ArrowUpRight size={13} /></button><button className="launcher-logout" onClick={handleLogout}>Log out</button></div>
           <div className="reference-account"><span className="home-avatar">{home.user.avatarUrl ? <img src={home.user.avatarUrl} alt="" /> : accountInitial}</span><span>{home.user.displayName}</span></div>
           <div className="launcher-home-music">{renderHubMusic()}</div>
         </header>
@@ -1579,7 +1657,10 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
           <article className="launcher-setting-row"><div><strong>Open when I sign in</strong><p>Start Play Aethro when you log in to your computer.</p></div><label className="launcher-toggle"><input type="checkbox" checked={launchAtLogin} disabled={autostartLoading} onChange={event => void updateLaunchAtLogin(event.target.checked)} /><span /></label></article>
           <article className="launcher-setting-row"><div><strong>Launcher music</strong><p>Play the launcher soundtrack while you browse.</p></div><label className="launcher-toggle"><input type="checkbox" checked={musicEnabled} onChange={event => setMusicEnabled(event.target.checked)} /><span /></label></article>
           <article className="launcher-setting-row launcher-volume-row"><div><strong>Music volume</strong><p>Current volume: {musicVolume}%</p></div><input type="range" min="0" max="100" value={musicVolume} onChange={event => setMusicVolume(Number(event.target.value))} aria-label="Launcher music volume" /></article>
-          <article className="launcher-setting-row"><div><strong>Discord Rich Presence</strong><p>Show which Play Aethro game is open, with artwork and elapsed time. No character or account details are shared.</p></div><label className="launcher-toggle"><input type="checkbox" aria-label="Discord Rich Presence" checked={discordPresence ?? false} disabled={discordPresence === null || discordPresenceSaving} onChange={event => void updateDiscordPresence(event.target.checked)} /><span /></label></article>
+          <article className="launcher-setting-row"><div><strong>Discord Rich Presence</strong><p>Show which Play Aethro game is open, with artwork and elapsed time.</p></div><label className="launcher-toggle"><input type="checkbox" aria-label="Discord Rich Presence" checked={discordPresence ?? false} disabled={discordPresence === null || discordPresenceSaving} onChange={event => void updateDiscordPresence(event.target.checked)} /><span /></label></article>
+          <article className="launcher-setting-row"><div><strong>Share Reforged character</strong><p>Display your current character name, level, race and class on Discord. Off by default.</p></div><label className="launcher-toggle"><input type="checkbox" aria-label="Share Reforged character" checked={sharing.character} disabled={discordPresence !== true} onChange={event => changeSharing('character', event.target.checked)} /><span /></label></article>
+          <article className="launcher-setting-row"><div><strong>Share Reforged location</strong><p>Display your current zone or instance name. Never shares coordinates. Off by default.</p></div><label className="launcher-toggle"><input type="checkbox" aria-label="Share Reforged location" checked={sharing.location} disabled={discordPresence !== true} onChange={event => changeSharing('location', event.target.checked)} /><span /></label></article>
+          <article className="launcher-setting-row"><div><strong>Share Reforged activity</strong><p>Show dungeon, raid, battleground, arena, Mythic+ tier or Timewalking activity. Off by default.</p></div><label className="launcher-toggle"><input type="checkbox" aria-label="Share Reforged activity" checked={sharing.activity} disabled={discordPresence !== true} onChange={event => changeSharing('activity', event.target.checked)} /><span /></label></article>
           {discordPresenceError && <p className="error" role="status">{discordPresenceError}</p>}
           {autostartError && <p className="error" role="status">{autostartError}</p>}
           <button className="launcher-settings-back" onClick={returnToLauncherHome}>Back to Home</button>
@@ -2241,7 +2322,7 @@ export function Dashboard({ session, home, onLogout, onSessionUpdated }: Props) 
             <div className="launcher-home-links">
               <button onClick={() => openExternal(home.links.website)}>Website <ArrowUpRight size={13} /></button>
               <button onClick={() => openExternal(home.links.discord)}>Discord <ArrowUpRight size={13} /></button>
-              <button className="launcher-logout" onClick={onLogout}>Log out</button>
+              <button className="launcher-logout" onClick={handleLogout}>Log out</button>
             </div>
             <div className="reference-account"><span className="home-avatar">{home.user.avatarUrl ? <img src={home.user.avatarUrl} alt="" /> : accountInitial}</span><span>{home.user.displayName}</span></div>
             <div className="launcher-home-music">{renderHubMusic()}</div>
